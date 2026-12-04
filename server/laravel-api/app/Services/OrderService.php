@@ -1,0 +1,336 @@
+<?php
+
+namespace App\Services;
+
+use App\Exceptions\ApiException;
+use App\Models\License;
+use App\Models\Order;
+use App\Models\Package;
+use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\DB;
+use InvalidArgumentException;
+
+class OrderService
+{
+    public function __construct(
+        private readonly LicenseService $licenses,
+        private readonly QrisService $qris,
+    ) {}
+
+    public function amountsMatch(?string $a, ?string $b): bool
+    {
+        if ($a === null || $b === null || $a === '' || $b === '') {
+            return false;
+        }
+        $numRe = '/^[+-]?\d+(\.\d+)?$/';
+        if (preg_match($numRe, trim($a)) !== 1 || preg_match($numRe, trim($b)) !== 1) {
+            return false;
+        }
+
+        return bccomp(trim($a), trim($b), 8) === 0;
+    }
+
+    public function sweepStalePending(): int
+    {
+        $cutoff = CarbonImmutable::now('UTC')->subHours((int) config('elsaver.pending_order_stale_hours', 24));
+        $staleOrders = Order::query()
+            ->where('status', 'pending')
+            ->where('created_at', '<', $cutoff)
+            ->lockForUpdate()
+            ->get();
+
+        $now = CarbonImmutable::now('UTC');
+        foreach ($staleOrders as $order) {
+            $reservedKey = $order->license_key;
+            $order->status = 'cancelled';
+            $order->cancelled_at = $now;
+            $order->license_key = null;
+            $order->save();
+
+            if ($reservedKey) {
+                License::query()->where('license_key', $reservedKey)->delete();
+            }
+        }
+
+        return $staleOrders->count();
+    }
+
+    public function createOrder(string $rawDeviceId, string $packageId): array
+    {
+        $deviceId = $this->licenses->validateDeviceId($rawDeviceId);
+
+        /** @var Package|null $pkg */
+        $pkg = Package::query()->where('id', $packageId)->where('is_active', true)->first();
+        if ($pkg === null) {
+            throw new ApiException(400, 'Paket tidak dikenal');
+        }
+
+        $staticQris = (string) config('elsaver.static_qris', '');
+        if (trim($staticQris) === '') {
+            throw new ApiException(503, 'QRIS belum dikonfigurasi');
+        }
+
+        try {
+            $probe = $this->qris->toDynamic($staticQris, (string) $pkg->price);
+        } catch (InvalidArgumentException) {
+            throw new ApiException(503, 'QRIS belum dikonfigurasi dengan benar');
+        }
+        if ($probe === '') {
+            throw new ApiException(503, 'QRIS belum dikonfigurasi dengan benar');
+        }
+
+        $freshCutoff = CarbonImmutable::now('UTC')->subHours(
+            (int) config('elsaver.webhook_amount_match_max_age_hours', 48)
+        );
+
+        [$orderId, $grossAmount] = DB::transaction(function () use ($deviceId, $pkg, $freshCutoff) {
+            $this->sweepStalePending();
+
+            $pendingCount = Order::query()
+                ->where('device_id', $deviceId)
+                ->where('status', 'pending')
+                ->lockForUpdate()
+                ->count();
+
+            $cap = (int) config('elsaver.max_pending_orders_per_device', 3);
+            if ($pendingCount >= $cap) {
+                throw new ApiException(
+                    429,
+                    'Terlalu banyak order belum dibayar; tunggu atau selesaikan order lama'
+                );
+            }
+
+            $attempts = 0;
+            do {
+                $candidateId = bin2hex(random_bytes(8));
+                $suffix = $this->qris->uniqueSuffix($candidateId);
+                $candidateAmount = (string) ($pkg->price + $suffix);
+                $collision = Order::query()->where('order_id', $candidateId)->exists()
+                    || Order::query()
+                        ->where('status', 'pending')
+                        ->where('package_id', $pkg->id)
+                        ->where('gross_amount', $candidateAmount)
+                        ->where('created_at', '>', $freshCutoff)
+                        ->exists();
+                $attempts++;
+            } while ($collision && $attempts < 10);
+
+            $licenseKey = $this->licenses->generateUniqueKey();
+            License::query()->create([
+                'license_key' => $licenseKey,
+                'device_id' => null,
+                'redeemed_at' => null,
+                'source' => 'order',
+            ]);
+
+            Order::query()->create([
+                'order_id' => $candidateId,
+                'device_id' => $deviceId,
+                'package_id' => $pkg->id,
+                'price' => $pkg->price,
+                'gross_amount' => $candidateAmount,
+                'status' => 'pending',
+                'license_key' => $licenseKey,
+                'paid_at' => null,
+            ]);
+
+            return [$candidateId, $candidateAmount];
+        });
+
+        $qrisPayload = $this->qris->toDynamic($staticQris, $grossAmount);
+
+        return [
+            'order_id' => $orderId,
+            'package_id' => $pkg->id,
+            'package_name' => $pkg->name,
+            'price' => $pkg->price,
+            'gross_amount' => $grossAmount,
+            'qris' => $qrisPayload,
+            'payment_info' => (string) config('elsaver.payment_info'),
+        ];
+    }
+
+    public function getOrderStatus(string $orderId): array
+    {
+        /** @var Order|null $order */
+        $order = Order::query()->with(['package', 'license'])->find($orderId);
+        if ($order === null) {
+            throw new ApiException(404, 'Order tidak ditemukan');
+        }
+
+        $staticQris = (string) config('elsaver.static_qris', '');
+        $qrisPayload = '';
+        if (trim($staticQris) !== '') {
+            try {
+                $qrisPayload = $this->qris->toDynamic($staticQris, (string) ($order->gross_amount ?? ''));
+            } catch (InvalidArgumentException) {
+                $qrisPayload = '';
+            }
+        }
+
+        $result = [
+            'order_id' => $order->order_id,
+            'status' => $order->status,
+            'package_id' => $order->package_id,
+            'price' => $order->price,
+            'gross_amount' => $order->gross_amount,
+            'qris' => $qrisPayload,
+            'package_name' => $order->package?->name,
+        ];
+
+        if ($order->status === 'paid' && $order->license_key) {
+            $result['license_key'] = $order->license_key;
+            $result['expires_at'] = $order->license?->expires_at?->utc()->toIso8601String();
+        }
+
+        return $result;
+    }
+
+    public function historyForDevice(string $rawDeviceId): array
+    {
+        $deviceId = $this->licenses->validateDeviceId($rawDeviceId);
+
+        $rows = Order::query()
+            ->with('package')
+            ->where('device_id', $deviceId)
+            ->orderByDesc('created_at')
+            ->limit(50)
+            ->get()
+            ->map(fn (Order $o) => [
+                'order_id' => $o->order_id,
+                'package_id' => $o->package_id,
+                'package_name' => $o->package?->name,
+                'price' => $o->price,
+                'gross_amount' => $o->gross_amount,
+                'status' => $o->status,
+                'created_at' => $o->created_at?->utc()->toIso8601String(),
+                'paid_at' => $o->paid_at?->utc()->toIso8601String(),
+            ])
+            ->values()
+            ->all();
+
+        return ['orders' => $rows];
+    }
+
+    public function cancelOrder(string $rawDeviceId, string $orderId): array
+    {
+        $deviceId = $this->licenses->validateDeviceId($rawDeviceId);
+
+        return DB::transaction(function () use ($deviceId, $orderId) {
+            /** @var Order|null $order */
+            $order = Order::query()->where('order_id', $orderId)->lockForUpdate()->first();
+            if ($order === null) {
+                throw new ApiException(404, 'Order tidak ditemukan');
+            }
+            if ($order->device_id !== $deviceId) {
+                throw new ApiException(403, 'Order bukan milik perangkat ini');
+            }
+            if ($order->status !== 'pending') {
+                return ['status' => 'ok', 'already' => $order->status];
+            }
+
+            $reservedKey = $order->license_key;
+            $order->status = 'cancelled';
+            $order->cancelled_at = CarbonImmutable::now('UTC');
+            $order->license_key = null;
+            $order->save();
+
+            if ($reservedKey) {
+                License::query()->where('license_key', $reservedKey)->delete();
+            }
+
+            return ['status' => 'ok', 'cancelled' => true];
+        });
+    }
+
+    public function processWebhook(array $payload): array
+    {
+        $secret = (string) config('elsaver.webhook_secret', '');
+        if ($secret === '') {
+            throw new ApiException(503, 'Webhook belum dikonfigurasi');
+        }
+
+        $orderId = isset($payload['order_id']) ? (string) $payload['order_id'] : '';
+        $grossAmount = isset($payload['gross_amount']) ? (string) $payload['gross_amount'] : '';
+        $status = (string) ($payload['status'] ?? 'settlement');
+        $timestamp = $payload['timestamp'] ?? null;
+        $signature = (string) ($payload['signature'] ?? '');
+
+        $base = "{$orderId}|{$grossAmount}";
+        if ($timestamp !== null && $timestamp !== '') {
+            $tsInt = (int) $timestamp;
+            $tolerance = (int) config('elsaver.webhook_timestamp_tolerance_seconds', 300);
+            if (abs(CarbonImmutable::now('UTC')->timestamp - $tsInt) > $tolerance) {
+                throw new ApiException(403, 'Timestamp webhook kedaluwarsa');
+            }
+            $msg = "{$base}|{$tsInt}";
+        } else {
+            $msg = $base;
+        }
+
+        $expected = hash_hmac('sha256', $msg, $secret);
+        if ($signature === '' || ! hash_equals($expected, $signature)) {
+            throw new ApiException(403, 'Signature tidak valid');
+        }
+
+        if (! in_array(strtolower($status), ['settlement', 'paid', 'success'], true)) {
+            return ['status' => 'ignored', 'reason' => $status];
+        }
+
+        return DB::transaction(function () use ($orderId, $grossAmount) {
+            /** @var Order|null $order */
+            $order = null;
+
+            if ($orderId !== '') {
+                $order = Order::query()->where('order_id', $orderId)->lockForUpdate()->first();
+                if ($order !== null && $grossAmount !== '' && ! $this->amountsMatch($grossAmount, $order->gross_amount)) {
+                    throw new ApiException(409, 'Jumlah pembayaran tidak cocok dengan order');
+                }
+            }
+
+            if ($order === null && $grossAmount !== '') {
+                $cutoff = CarbonImmutable::now('UTC')->subHours((int) config('elsaver.webhook_amount_match_max_age_hours', 48));
+                $candidates = Order::query()
+                    ->where('status', 'pending')
+                    ->where('created_at', '>', $cutoff)
+                    ->orderByDesc('created_at')
+                    ->lockForUpdate()
+                    ->get();
+
+                foreach ($candidates as $candidate) {
+                    if ($this->amountsMatch($candidate->gross_amount, $grossAmount)) {
+                        $order = $candidate;
+                        break;
+                    }
+                }
+            }
+
+            if ($order === null) {
+                throw new ApiException(404, 'Order tidak ditemukan');
+            }
+
+            if ($order->status === 'paid') {
+                return [
+                    'status' => 'ok',
+                    'already_paid' => true,
+                    'order_id' => $order->order_id,
+                ];
+            }
+
+            $order->load('package');
+            // Recover gracefully if user paid an order right after 24h auto-sweep/cancel.
+            $this->licenses->activateForOrder($order, mintIfMissing: $order->status === 'cancelled');
+
+            $order->status = 'paid';
+            $order->cancelled_at = null;
+            $order->paid_at = CarbonImmutable::now('UTC');
+            $order->save();
+
+            return [
+                'status' => 'ok',
+                'paid' => true,
+                'order_id' => $order->order_id,
+            ];
+        });
+    }
+}

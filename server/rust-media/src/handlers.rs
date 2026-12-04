@@ -1,0 +1,620 @@
+use std::io::SeekFrom;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Extension, Path as AxumPath, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::io::ReaderStream;
+use uuid::Uuid;
+
+use crate::cache::InfoCache;
+use crate::config::{
+    DOWNLOAD_RATE_LIMIT, INFO_RATE_LIMIT, YTDLP_DOWNLOAD_TIMEOUT_SECS, YTDLP_INFO_TIMEOUT_SECS,
+};
+use crate::errors::{busy_response, error_response, simple_error};
+use crate::media::{
+    build_info_response, content_type_for_served_file, cookie_args, cookie_platform,
+    download_response, is_manifest_stream_url, sanitize_title,
+};
+use crate::security::{
+    extract_client_ip, resolve_served_file, validate_source_url, verify_api_key, DnsResolver,
+    RateLimiter,
+};
+use crate::threads::{extract_threads, is_threads_url, threads_info_response, ThreadsFetcher};
+use crate::ytdlp::YtdlpRunner;
+
+pub struct AppState {
+    pub config: crate::config::AppConfig,
+    pub rate_limiter: RateLimiter,
+    pub dns: Arc<dyn DnsResolver>,
+    pub ytdlp: Arc<dyn YtdlpRunner>,
+    pub threads: Arc<dyn ThreadsFetcher>,
+    pub info_semaphore: Arc<Semaphore>,
+    pub download_semaphore: Arc<Semaphore>,
+    pub info_cache: InfoCache,
+}
+
+fn default_quality() -> String {
+    "720".to_string()
+}
+
+fn default_mode() -> String {
+    "video".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VideoRequest {
+    pub url: String,
+    #[serde(default = "default_quality")]
+    pub quality: String,
+    #[serde(default = "default_mode")]
+    pub mode: String,
+}
+
+fn check_api_key(headers: &HeaderMap, state: &AppState) -> Result<(), Response> {
+    let provided = headers.get("x-api-key").and_then(|v| v.to_str().ok());
+    if !verify_api_key(provided, &state.config.api_key) {
+        return Err(simple_error(StatusCode::UNAUTHORIZED, "Invalid API key"));
+    }
+    Ok(())
+}
+
+fn check_rate_limit(
+    headers: &HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    state: &AppState,
+    scope: &str,
+    limit: usize,
+    window_secs: u64,
+) -> Result<(), Response> {
+    let peer = connect_info.map(|Extension(ConnectInfo(addr))| addr);
+    let ip = extract_client_ip(headers, peer);
+    if !state.rate_limiter.check(&ip, scope, limit, window_secs) {
+        return Err(simple_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Terlalu banyak permintaan, coba lagi nanti",
+        ));
+    }
+    Ok(())
+}
+
+async fn acquire_slot(
+    sem: &Arc<Semaphore>,
+    wait_secs: u64,
+) -> Result<OwnedSemaphorePermit, Response> {
+    match tokio::time::timeout(
+        Duration::from_secs(wait_secs),
+        sem.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => Ok(permit),
+        _ => Err(busy_response()),
+    }
+}
+
+pub async fn get_info(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Json(req): Json<VideoRequest>,
+) -> Response {
+    if let Err(resp) = check_api_key(&headers, &state) {
+        return resp;
+    }
+    if let Err(resp) = check_rate_limit(
+        &headers,
+        connect_info,
+        &state,
+        "info",
+        INFO_RATE_LIMIT.0,
+        INFO_RATE_LIMIT.1,
+    ) {
+        return resp;
+    }
+
+    if let Err(err) = validate_source_url(&req.url, state.dns.as_ref()).await {
+        return error_response(err, None);
+    }
+
+    if let Some(cached) = state.info_cache.get(&req.url) {
+        return (StatusCode::OK, Json(cached)).into_response();
+    }
+
+    let _permit = match acquire_slot(
+        &state.info_semaphore,
+        state.config.queue_wait_timeout_secs,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    if is_threads_url(&req.url) {
+        return match extract_threads(&req.url, state.dns.as_ref(), state.threads.as_ref()).await {
+            Ok(post) => {
+                let body = threads_info_response(&post);
+                state.info_cache.insert(req.url, body.clone());
+                (StatusCode::OK, Json(body)).into_response()
+            }
+            Err(err) => error_response(err, Some("temporarily-unavailable")),
+        };
+    }
+
+    let mut args = vec!["-j".to_string(), "--no-playlist".to_string()];
+    args.extend(cookie_args(&req.url, &state.config.cookie_dir));
+    args.push("--".to_string());
+    args.push(req.url.clone());
+
+    let out = match state.ytdlp.run(&args, YTDLP_INFO_TIMEOUT_SECS).await {
+        Ok(out) => out,
+        Err(err) => return error_response(err, None),
+    };
+
+    let data: Value = match serde_json::from_str(&out.stdout) {
+        Ok(val) => val,
+        Err(err) => return error_response(err.to_string(), None),
+    };
+
+    let body = build_info_response(&data);
+    state.info_cache.insert(req.url, body.clone());
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+pub async fn get_download(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Json(req): Json<VideoRequest>,
+) -> Response {
+    if let Err(resp) = check_api_key(&headers, &state) {
+        return resp;
+    }
+    if let Err(resp) = check_rate_limit(
+        &headers,
+        connect_info,
+        &state,
+        "download",
+        DOWNLOAD_RATE_LIMIT.0,
+        DOWNLOAD_RATE_LIMIT.1,
+    ) {
+        return resp;
+    }
+
+    if let Err(err) = validate_source_url(&req.url, state.dns.as_ref()).await {
+        return error_response(err, None);
+    }
+
+    let _permit = match acquire_slot(
+        &state.download_semaphore,
+        state.config.queue_wait_timeout_secs,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    if is_threads_url(&req.url) {
+        let post =
+            match extract_threads(&req.url, state.dns.as_ref(), state.threads.as_ref()).await {
+                Ok(p) => p,
+                Err(err) => return error_response(err, Some("temporarily-unavailable")),
+            };
+        let selected = req.quality.trim().trim_end_matches(['p', 'P']);
+        let index: Option<usize> = if !selected.is_empty()
+            && selected.chars().all(|c| c.is_ascii_digit())
+            && selected != "720"
+        {
+            selected.parse::<usize>().ok().and_then(|n| n.checked_sub(1))
+        } else {
+            Some(0)
+        };
+        let Some(item) = index.and_then(|i| post.media.get(i)) else {
+            return error_response("Threads media unavailable", Some("unavailable"));
+        };
+        let safe_title = sanitize_title(&post.title, "Threads post");
+        let filename = format!("{safe_title}{}", item.extension);
+        return (
+            StatusCode::OK,
+            Json(download_response(
+                "redirect",
+                &item.url,
+                &safe_title,
+                &filename,
+                &state.config.public_base_url,
+            )),
+        )
+            .into_response();
+    }
+
+    if req.mode == "audio" {
+        return match download_audio(&state, &req.url).await {
+            Ok(body) => (StatusCode::OK, Json(body)).into_response(),
+            Err(err) => error_response(err, None),
+        };
+    }
+
+    let height = req.quality.trim().trim_end_matches(['p', 'P']).to_string();
+    if !(3..=4).contains(&height.len()) || !height.chars().all(|c| c.is_ascii_digit()) {
+        return error_response(format!("Invalid quality: {}", req.quality), Some("unavailable"));
+    }
+
+    // YouTube CDN URLs are locked to the extractor IP; serve merged files via /files.
+    if cookie_platform(&req.url) == Some("youtube") {
+        return match download_merged(&state, &req.url, &height).await {
+            Ok(body) => (StatusCode::OK, Json(body)).into_response(),
+            Err(err) => error_response(err, None),
+        };
+    }
+
+    let muxed_spec = format!("best[height<={height}][ext=mp4]/best[height<={height}]/best");
+    let mut args = vec![
+        "-f".to_string(),
+        muxed_spec,
+        "--no-playlist".to_string(),
+        "--print".to_string(),
+        "%(urls)s|@@|%(title)s|@@|%(ext)s".to_string(),
+    ];
+    args.extend(cookie_args(&req.url, &state.config.cookie_dir));
+    args.push("--".to_string());
+    args.push(req.url.clone());
+
+    let out = match state.ytdlp.run(&args, YTDLP_INFO_TIMEOUT_SECS).await {
+        Ok(out) => out,
+        Err(err) => return error_response(err, None),
+    };
+
+    let trimmed = out.stdout.trim();
+    if let Some((url, metadata)) = trimmed.split_once("|@@|") {
+        if let Some((raw_title, raw_ext)) = metadata.rsplit_once("|@@|") {
+            let direct_ok = url.starts_with("http")
+                && !url.contains('\n')
+                && !url.contains('\r')
+                && !is_manifest_stream_url(url);
+            if direct_ok {
+                let ext = {
+                    let t = raw_ext.trim();
+                    if t.is_empty() {
+                        "mp4"
+                    } else {
+                        t
+                    }
+                };
+                let title = sanitize_title(raw_title, "video");
+                let filename = format!("{title}.{ext}");
+                return (
+                    StatusCode::OK,
+                    Json(download_response(
+                        "redirect",
+                        url,
+                        &title,
+                        &filename,
+                        &state.config.public_base_url,
+                    )),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    match download_merged(&state, &req.url, &height).await {
+        Ok(body) => (StatusCode::OK, Json(body)).into_response(),
+        Err(err) => error_response(err, None),
+    }
+}
+
+async fn cleanup_token_files(download_dir: &Path, token: &str) {
+    let prefix = format!("{token}.");
+    if let Ok(mut entries) = tokio::fs::read_dir(download_dir).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with(&prefix) {
+                    let _ = tokio::fs::remove_file(entry.path()).await;
+                }
+            }
+        }
+    }
+}
+
+async fn find_token_file(download_dir: &Path, token: &str, exact_ext: Option<&str>) -> Option<PathBuf> {
+    let prefix = format!("{token}.");
+    let expected_name = exact_ext.map(|ext| format!("{token}{ext}"));
+    let mut entries = tokio::fs::read_dir(download_dir).await.ok()?;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let matches = match &expected_name {
+            Some(exact) => name_str == exact,
+            None => name_str.starts_with(&prefix),
+        };
+        if matches {
+            if let Ok(meta) = entry.metadata().await {
+                if meta.is_file() && meta.len() > 0 {
+                    return Some(entry.path());
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn download_and_serve(
+    state: &AppState,
+    url: &str,
+    fmt_args: &[String],
+    exact_fallback_ext: Option<&str>,
+    served_ext: &str,
+    default_title: &str,
+    empty_error: &str,
+) -> Result<Value, String> {
+    if let Err(err) = tokio::fs::create_dir_all(&state.config.download_dir).await {
+        return Err(format!("Failed to prepare download dir: {err}"));
+    }
+
+    let token = Uuid::new_v4().simple().to_string();
+    let out_tmpl = state
+        .config
+        .download_dir
+        .join(format!("{token}.%(ext)s"))
+        .to_string_lossy()
+        .into_owned();
+
+    let mut args = fmt_args.to_vec();
+    args.extend([
+        "-o".to_string(),
+        out_tmpl,
+        "--no-playlist".to_string(),
+        "--print".to_string(),
+        "after_move:%(title)s|@@|%(filepath)s".to_string(),
+    ]);
+    args.extend(cookie_args(url, &state.config.cookie_dir));
+    args.push("--".to_string());
+    args.push(url.to_string());
+
+    let result = async {
+        let out = state
+            .ytdlp
+            .run(&args, YTDLP_DOWNLOAD_TIMEOUT_SECS)
+            .await?;
+
+        let trimmed = out.stdout.trim();
+        let (title_raw, path_str) = match trimmed.rsplit_once("|@@|") {
+            Some((t, p)) => (t.trim(), p.trim()),
+            None => ("", trimmed),
+        };
+        let title = sanitize_title(title_raw, default_title);
+
+        let reported_valid = if !path_str.is_empty() {
+            let p = PathBuf::from(path_str);
+            match tokio::fs::metadata(&p).await {
+                Ok(m) if m.is_file() && m.len() > 0 => Some(p),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let final_path = match reported_valid {
+            Some(p) => p,
+            None => find_token_file(&state.config.download_dir, &token, exact_fallback_ext)
+                .await
+                .ok_or_else(|| empty_error.to_string())?,
+        };
+
+        let file_name = final_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| empty_error.to_string())?;
+
+        Ok(download_response(
+            "tunnel",
+            &format!("/files/{file_name}"),
+            &title,
+            &format!("{title}{served_ext}"),
+            &state.config.public_base_url,
+        ))
+    }
+    .await;
+
+    if result.is_err() {
+        cleanup_token_files(&state.config.download_dir, &token).await;
+    }
+
+    result
+}
+
+async fn download_merged(state: &AppState, url: &str, height: &str) -> Result<Value, String> {
+    let format_spec = format!("bestvideo[height<={height}]+bestaudio/best[height<={height}]/best");
+    let args = vec![
+        "-f".to_string(),
+        format_spec,
+        "--merge-output-format".to_string(),
+        "mp4".to_string(),
+    ];
+    download_and_serve(
+        state,
+        url,
+        &args,
+        None,
+        ".mp4",
+        "video",
+        "Download failed: empty or missing output",
+    )
+    .await
+}
+
+async fn download_audio(state: &AppState, url: &str) -> Result<Value, String> {
+    let args = vec![
+        "-f".to_string(),
+        "bestaudio/best".to_string(),
+        "--extract-audio".to_string(),
+        "--audio-format".to_string(),
+        "mp3".to_string(),
+        "--audio-quality".to_string(),
+        "0".to_string(),
+    ];
+    download_and_serve(
+        state,
+        url,
+        &args,
+        Some(".mp3"),
+        ".mp3",
+        "audio",
+        "Audio extraction failed: empty output",
+    )
+    .await
+}
+
+/// Parse single RFC 9110 byte range (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`).
+/// Returns `Ok(None)` if no valid unit header, `Ok(Some((start, end)))` on valid range,
+/// or `Err(())` when range is malformed or out of bounds (HTTP 416).
+fn parse_byte_range(raw: &str, total: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some((unit, spec)) = raw.trim().split_once('=') else {
+        return Err(());
+    };
+    if !unit.trim().eq_ignore_ascii_case("bytes") {
+        return Ok(None);
+    }
+    let spec = spec.trim();
+    if spec.contains(',') {
+        return Err(());
+    }
+    let Some((start_str, end_str)) = spec.split_once('-') else {
+        return Err(());
+    };
+    let start_s = start_str.trim();
+    let end_s = end_str.trim();
+
+    if start_s.is_empty() {
+        let suffix: u64 = end_s.parse().map_err(|_| ())?;
+        if suffix == 0 || total == 0 {
+            return Err(());
+        }
+        let start = total.saturating_sub(suffix);
+        return Ok(Some((start, total - 1)));
+    }
+
+    let start: u64 = start_s.parse().map_err(|_| ())?;
+    if start >= total {
+        return Err(());
+    }
+
+    if end_s.is_empty() {
+        return Ok(Some((start, total - 1)));
+    }
+
+    let end: u64 = end_s.parse().map_err(|_| ())?;
+    if start > end {
+        return Err(());
+    }
+    Ok(Some((start, end.min(total - 1))))
+}
+
+pub async fn serve_file(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(filename): AxumPath<String>,
+) -> Response {
+    let Some(filepath) = resolve_served_file(&state.config.download_dir, &filename) else {
+        return simple_error(StatusCode::NOT_FOUND, "File not found");
+    };
+
+    let mut file = match tokio::fs::File::open(&filepath).await {
+        Ok(f) => f,
+        Err(_) => return simple_error(StatusCode::NOT_FOUND, "File not found"),
+    };
+
+    let total_size = match file.metadata().await {
+        Ok(m) if m.len() > 0 => m.len(),
+        _ => return simple_error(StatusCode::NOT_FOUND, "File not found"),
+    };
+
+    let content_type = content_type_for_served_file(&filename);
+
+    let byte_range = match headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        Some(raw) => match parse_byte_range(raw, total_size) {
+            Ok(opt) => opt,
+            Err(()) => {
+                let mut resp = Response::new(Body::empty());
+                *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+                if let Ok(cr) = HeaderValue::from_str(&format!("bytes */{total_size}")) {
+                    resp.headers_mut().insert(header::CONTENT_RANGE, cr);
+                }
+                return resp;
+            }
+        },
+        None => None,
+    };
+
+    let (status, body, length, content_range) = if let Some((start, end)) = byte_range {
+        if file.seek(SeekFrom::Start(start)).await.is_err() {
+            return simple_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to seek media file");
+        }
+        let len = end - start + 1;
+        let stream = ReaderStream::new(file.take(len));
+        (
+            StatusCode::PARTIAL_CONTENT,
+            Body::from_stream(stream),
+            len,
+            Some(format!("bytes {start}-{end}/{total_size}")),
+        )
+    } else {
+        let stream = ReaderStream::new(file);
+        (StatusCode::OK, Body::from_stream(stream), total_size, None)
+    };
+
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    let resp_headers = response.headers_mut();
+    resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    resp_headers.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&length.to_string()).expect("numeric length header"),
+    );
+    if let Some(cr) = content_range {
+        if let Ok(val) = HeaderValue::from_str(&cr) {
+            resp_headers.insert(header::CONTENT_RANGE, val);
+        }
+    }
+    if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        resp_headers.insert(header::CONTENT_DISPOSITION, disp);
+    }
+    response
+}
+
+pub async fn health(State(state): State<Arc<AppState>>) -> Response {
+    let (version, ffmpeg_available, deno_available) = tokio::join!(
+        state.ytdlp.version(),
+        state.ytdlp.ffmpeg_available(),
+        state.ytdlp.deno_available()
+    );
+    let max_downloads = state.config.max_concurrent_downloads;
+    let active_downloads = max_downloads.saturating_sub(state.download_semaphore.available_permits());
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "ytdlp_version": version,
+            "ffmpeg_available": ffmpeg_available,
+            "deno_available": deno_available,
+            "active_downloads": active_downloads,
+            "max_concurrent_downloads": max_downloads,
+        })),
+    )
+        .into_response()
+}

@@ -1,0 +1,29 @@
+[Unit]
+Description=EL-Saver Rust/Axum Media Worker (replaces ytdlp_api.py)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=anrsaver
+Group=anrsaver
+UMask=0077
+WorkingDirectory=/opt/anrsaver
+EnvironmentFile=/opt/anrsaver/.env
+# deno (in /usr/local/bin) and yt-dlp (in /opt/anrsaver/venv/bin) must remain on PATH
+# so yt-dlp's EJS solver can resolve YouTube challenges cleanly.
+Environment=PATH=/opt/anrsaver/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=BIND_ADDR=127.0.0.1:9002
+Environment=MAX_CONCURRENT_INFO=8
+Environment=MAX_CONCURRENT_DOWNLOADS=4
+Environment=QUEUE_WAIT_TIMEOUT_SECS=15
+Environment=INFO_CACHE_TTL_SECS=120
+Environment=DOWNLOAD_TTL_SECS=3600
+ExecStart=/opt/anrsaver/bin/el-saver-media
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

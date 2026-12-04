@@ -1,0 +1,21 @@
+[Unit]
+Description=EL-Saver Laravel Scheduler Worker (stale order sweep & maintenance)
+# HTTP traffic is served by PHP-FPM (/etc/php/8.4/fpm/pool.d/elsaver.conf + Caddy php_fastcgi).
+# If running Octane/FrankenPHP instead of PHP-FPM, replace ExecStart with your Octane binary on 127.0.0.1:9005.
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=anrsaver
+Group=anrsaver
+UMask=0077
+WorkingDirectory=/opt/anrsaver/server/laravel-api
+EnvironmentFile=/opt/anrsaver/.env
+ExecStart=/usr/bin/php artisan schedule:work
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,272 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use serde_json::{json, Value};
+use url::Url;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaMetadata {
+    pub extension: String,
+    pub media_kind: String,
+    pub content_type: String,
+}
+
+pub fn host_matches(host: &str, domain: &str) -> bool {
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
+
+/// Map a URL hostname to its cookie file; YouTube Music/embed shares YouTube cookies.
+pub fn cookie_platform(raw_url: &str) -> Option<&'static str> {
+    let parsed = Url::parse(raw_url).ok()?;
+    let host = parsed.host_str()?.to_lowercase();
+    let routes: &[(&[&str], &str)] = &[
+        (&["youtube.com", "youtu.be", "youtube-nocookie.com"], "youtube"),
+        (&["instagram.com", "instagr.am", "threads.net", "threads.com"], "instagram"),
+        (&["twitter.com", "x.com"], "twitter"),
+        (&["facebook.com", "fb.watch", "fb.com"], "facebook"),
+        (&["bilibili.tv", "biliintl.com", "b23.tv"], "bilibili"),
+        (&["tiktok.com"], "tiktok"),
+    ];
+    for (domains, platform) in routes {
+        if domains.iter().any(|domain| host_matches(&host, domain)) {
+            return Some(platform);
+        }
+    }
+    None
+}
+
+/// Return ["--cookies", path] if a cookie file exists for this platform.
+pub fn cookie_args(raw_url: &str, cookie_dir: &Path) -> Vec<String> {
+    let Some(platform) = cookie_platform(raw_url) else {
+        return Vec::new();
+    };
+    let cookie_file = cookie_dir.join(format!("{platform}.txt"));
+    if cookie_file.exists() {
+        vec![
+            "--cookies".to_string(),
+            cookie_file.to_string_lossy().into_owned(),
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Detect streaming manifest URLs (.m3u8 / .mpd) so /download remuxes them server-side
+/// instead of returning a playlist URL that mobile file validation rejects.
+pub fn is_manifest_stream_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return false;
+    };
+    let path = parsed.path().to_lowercase();
+    path.ends_with(".m3u8") || path.ends_with(".mpd") || path.contains("/hls/")
+}
+
+/// Clean control characters and bound title length safely.
+pub fn sanitize_title(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned.chars().take(180).collect()
+    }
+}
+
+pub fn content_type_for_served_file(filename: &str) -> &'static str {
+    let lower = filename.to_lowercase();
+    if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".m4a") {
+        "audio/mp4"
+    } else if lower.ends_with(".opus") {
+        "audio/opus"
+    } else if lower.ends_with(".webm") {
+        "video/webm"
+    } else if lower.ends_with(".mkv") {
+        "video/x-matroska"
+    } else if lower.ends_with(".mov") {
+        "video/quicktime"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+pub fn media_metadata(extension: &str) -> MediaMetadata {
+    let ext = {
+        let lower = extension.to_lowercase();
+        if lower.starts_with('.') {
+            lower
+        } else {
+            format!(".{lower}")
+        }
+    };
+    let content_type = match ext.as_str() {
+        ".mp3" => "audio/mpeg",
+        ".m4a" => "audio/mp4",
+        ".jpg" | ".jpeg" => "image/jpeg",
+        ".png" => "image/png",
+        ".webp" => "image/webp",
+        ".gif" => "image/gif",
+        ".mp4" => "video/mp4",
+        ".webm" => "video/webm",
+        ".mov" => "video/quicktime",
+        ".mkv" => "video/x-matroska",
+        ".opus" => "audio/opus",
+        _ => "application/octet-stream",
+    }
+    .to_string();
+
+    let prefix = content_type.split('/').next().unwrap_or("");
+    let media_kind = match prefix {
+        "audio" | "image" | "video" => prefix.to_string(),
+        _ => "video".to_string(),
+    };
+
+    MediaMetadata {
+        extension: ext,
+        media_kind,
+        content_type,
+    }
+}
+
+pub fn extension_from_url(raw_url: &str, fallback: &str) -> String {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return fallback.to_string();
+    };
+    let filename = parsed.path().rsplit('/').next().unwrap_or("");
+    if let Some((stem, ext)) = filename.rsplit_once('.') {
+        if !stem.is_empty() && !ext.is_empty() && ext.len() <= 5 {
+            return format!(".{}", ext.to_lowercase());
+        }
+    }
+    fallback.to_string()
+}
+
+pub fn download_response(
+    status: &str,
+    url: &str,
+    title: &str,
+    filename: &str,
+    public_base_url: &str,
+) -> Value {
+    let mut final_url = url.to_string();
+    if final_url.starts_with('/') && !public_base_url.is_empty() {
+        if let Ok(mut parsed_base) = Url::parse(public_base_url) {
+            if matches!(parsed_base.scheme(), "http" | "https") && parsed_base.has_host() {
+                parsed_base.set_query(None);
+                parsed_base.set_fragment(None);
+                let normalized = parsed_base.to_string();
+                let trimmed = normalized.trim_end_matches('/');
+                final_url = format!("{trimmed}{final_url}");
+            }
+        }
+    }
+
+    let suffix = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_else(|| ".mp4".to_string());
+    let meta = media_metadata(&suffix);
+
+    json!({
+        "status": status,
+        "url": final_url,
+        "title": title,
+        "filename": filename,
+        "extension": meta.extension,
+        "mediaKind": meta.media_kind,
+        "contentType": meta.content_type,
+    })
+}
+
+pub fn build_info_response(data: &Value) -> Value {
+    let mut by_height: HashMap<i64, Value> = HashMap::new();
+    let mut has_audio = false;
+
+    if let Some(items) = data.get("formats").and_then(Value::as_array) {
+        for item in items {
+            let vcodec = item.get("vcodec").and_then(Value::as_str).unwrap_or("none");
+            let acodec = item.get("acodec").and_then(Value::as_str).unwrap_or("none");
+            if acodec != "none" && vcodec == "none" {
+                has_audio = true;
+            }
+            let height = item.get("height").and_then(Value::as_i64).unwrap_or(0);
+            if vcodec == "none" || height <= 0 {
+                continue;
+            }
+            let size = item
+                .get("filesize")
+                .and_then(Value::as_u64)
+                .or_else(|| item.get("filesize_approx").and_then(Value::as_u64));
+
+            let prev_size = by_height
+                .get(&height)
+                .and_then(|prev| prev.get("filesize").and_then(Value::as_u64))
+                .unwrap_or(0);
+
+            let should_replace = !by_height.contains_key(&height)
+                || size.map(|s| prev_size < s).unwrap_or(false);
+
+            if should_replace {
+                let raw_ext = item.get("ext").and_then(Value::as_str).unwrap_or("mp4");
+                let ext = raw_ext.trim_start_matches('.');
+                let dot_ext = format!(".{ext}");
+                let meta = media_metadata(&dot_ext);
+                by_height.insert(
+                    height,
+                    json!({
+                        "height": height,
+                        "ext": ext,
+                        "filesize": size,
+                        "quality": format!("{height}p"),
+                        "extension": meta.extension,
+                        "mediaKind": meta.media_kind,
+                        "contentType": meta.content_type,
+                    }),
+                );
+            }
+        }
+    }
+
+    let mut formats: Vec<Value> = by_height.into_values().collect();
+    formats.sort_by(|a, b| {
+        let ha = a.get("height").and_then(Value::as_i64).unwrap_or(0);
+        let hb = b.get("height").and_then(Value::as_i64).unwrap_or(0);
+        hb.cmp(&ha)
+    });
+    formats.truncate(8);
+
+    let audio = if has_audio || formats.is_empty() {
+        let meta = media_metadata(".mp3");
+        json!({
+            "quality": "Audio (MP3)",
+            "ext": "mp3",
+            "height": 0,
+            "filesize": Value::Null,
+            "mode": "audio",
+            "extension": meta.extension,
+            "mediaKind": meta.media_kind,
+            "contentType": meta.content_type,
+        })
+    } else {
+        Value::Null
+    };
+
+    json!({
+        "status": "ok",
+        "title": data.get("title").and_then(Value::as_str).unwrap_or(""),
+        "thumbnail": data.get("thumbnail").and_then(Value::as_str).unwrap_or(""),
+        "duration": data.get("duration").cloned().unwrap_or(Value::Null),
+        "uploader": data.get("uploader").and_then(Value::as_str).unwrap_or(""),
+        "formats": formats,
+        "audio": audio,
+    })
+}

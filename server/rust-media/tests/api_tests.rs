@@ -1,0 +1,1296 @@
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::sync::Semaphore;
+use tower::ServiceExt;
+use url::Url;
+
+use el_saver_media::build_router;
+use el_saver_media::cache::InfoCache;
+use el_saver_media::config::AppConfig;
+use el_saver_media::errors::classify_error;
+use el_saver_media::handlers::AppState;
+use el_saver_media::media::{
+    build_info_response, cookie_args, cookie_platform, download_response, is_manifest_stream_url,
+    sanitize_title,
+};
+use el_saver_media::security::{
+    sweep_expired_downloads, validate_source_url, DnsResolver, RateLimiter,
+};
+use el_saver_media::threads::{
+    extract_threads, parse_threads_html, validate_threads_url, HttpThreadsFetcher, ThreadsFetcher,
+};
+use el_saver_media::ytdlp::{YtdlpOutput, YtdlpRunner};
+
+const TEST_API_KEY: &str = "test-api-key";
+const THREADS_HTML: &str = r#"
+<html><head>
+<meta property="og:title" content="Public thread">
+<meta property="og:description" content="A public post">
+<meta property="og:image" content="https://cdn.example/thumb.jpg">
+<meta property="og:video" content="https://cdn.example/video.mp4">
+<script type="application/ld+json">
+{"video": {"contentUrl": "https://cdn.example/video.mp4"},
+ "carousel": [{"image_url": "https://cdn.example/photo.jpg"},
+              {"image_url": "https://cdn.example/photo.jpg"}],
+ "video_versions": [{"url": "https://cdn.example/alternate.mp4"}],
+ "image_versions2": {"candidates": [{"url": "https://cdn.example/alternate.jpg"}]}}
+</script>
+</head></html>
+"#;
+
+struct MockDnsResolver {
+    responses: HashMap<String, Result<Vec<IpAddr>, String>>,
+    default_ip: IpAddr,
+}
+
+impl MockDnsResolver {
+    fn global_only() -> Self {
+        Self {
+            responses: HashMap::new(),
+            default_ip: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+        }
+    }
+
+    fn with_entry(mut self, host: &str, result: Result<Vec<IpAddr>, String>) -> Self {
+        self.responses.insert(host.to_string(), result);
+        self
+    }
+}
+
+#[async_trait]
+impl DnsResolver for MockDnsResolver {
+    async fn resolve(&self, host: &str) -> Result<Vec<IpAddr>, String> {
+        if let Some(entry) = self.responses.get(host) {
+            return entry.clone();
+        }
+        Ok(vec![self.default_ip])
+    }
+}
+
+type RunnerFn = dyn Fn(&[String], u64) -> Result<YtdlpOutput, String> + Send + Sync;
+
+struct MockYtdlpRunner {
+    calls: Arc<AtomicUsize>,
+    recorded_args: Arc<Mutex<Vec<Vec<String>>>>,
+    handler: Arc<RunnerFn>,
+    version: String,
+}
+
+impl MockYtdlpRunner {
+    fn from_fn<F>(f: F) -> Self
+    where
+        F: Fn(&[String], u64) -> Result<YtdlpOutput, String> + Send + Sync + 'static,
+    {
+        Self {
+            calls: Arc::new(AtomicUsize::new(0)),
+            recorded_args: Arc::new(Mutex::new(Vec::new())),
+            handler: Arc::new(f),
+            version: "2026.01.01".to_string(),
+        }
+    }
+
+    fn returning_ok(stdout: &str) -> Self {
+        let out = stdout.to_string();
+        Self::from_fn(move |_, _| {
+            Ok(YtdlpOutput {
+                stdout: out.clone(),
+                stderr: String::new(),
+            })
+        })
+    }
+
+    fn returning_err(err: &str) -> Self {
+        let msg = err.to_string();
+        Self::from_fn(move |_, _| Err(msg.clone()))
+    }
+}
+
+#[async_trait]
+impl YtdlpRunner for MockYtdlpRunner {
+    async fn run(&self, args: &[String], timeout_secs: u64) -> Result<YtdlpOutput, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.recorded_args.lock().unwrap().push(args.to_vec());
+        (self.handler)(args, timeout_secs)
+    }
+
+    async fn version(&self) -> String {
+        self.version.clone()
+    }
+}
+
+struct MockThreadsFetcher {
+    result: Result<String, String>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl MockThreadsFetcher {
+    fn ok(html: &str) -> Self {
+        Self {
+            result: Ok(html.to_string()),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn err(msg: &str) -> Self {
+        Self {
+            result: Err(msg.to_string()),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+#[async_trait]
+impl ThreadsFetcher for MockThreadsFetcher {
+    async fn fetch_html(&self, _url: &str, _dns: &dyn DnsResolver) -> Result<String, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.result.clone()
+    }
+}
+
+fn make_state(
+    temp_dir: &TempDir,
+    ytdlp: Arc<dyn YtdlpRunner>,
+    threads: Arc<dyn ThreadsFetcher>,
+) -> Arc<AppState> {
+    let download_dir = temp_dir.path().join("downloads");
+    let cookie_dir = temp_dir.path().join("cookies");
+    std::fs::create_dir_all(&download_dir).unwrap();
+    std::fs::create_dir_all(&cookie_dir).unwrap();
+
+    Arc::new(AppState {
+        config: AppConfig {
+            api_key: TEST_API_KEY.to_string(),
+            download_dir,
+            public_base_url: String::new(),
+            cookie_dir,
+            ytdlp_bin: "yt-dlp".to_string(),
+            bind_addr: "127.0.0.1:9002".to_string(),
+            max_concurrent_info: 8,
+            max_concurrent_downloads: 4,
+            queue_wait_timeout_secs: 1,
+            info_cache_ttl_secs: 120,
+            info_cache_max_entries: 64,
+            download_ttl_secs: 3600,
+        },
+        rate_limiter: RateLimiter::default(),
+        dns: Arc::new(MockDnsResolver::global_only()),
+        ytdlp,
+        threads,
+        info_semaphore: Arc::new(Semaphore::new(8)),
+        download_semaphore: Arc::new(Semaphore::new(4)),
+        info_cache: InfoCache::new(Duration::from_secs(120), 64),
+    })
+}
+
+async fn json_body(response: axum::response::Response) -> Value {
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn post_json(uri: &str, api_key: Option<&str>, xff: Option<&str>, body: Value) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(key) = api_key {
+        builder = builder.header("x-api-key", key);
+    }
+    if let Some(ip) = xff {
+        builder = builder.header("x-forwarded-for", ip);
+    }
+    builder.body(Body::from(body.to_string())).unwrap()
+}
+
+// --- Error Classifier Tests -------------------------------------------------
+
+#[test]
+fn class_error_common_ytdlp_failures() {
+    let cases = [
+        ("This video is private; login required", "auth-required"),
+        ("Please login to access this content", "auth-required"),
+        ("Redirected to the login page", "auth-required"),
+        ("This private account requires authentication", "auth-required"),
+        ("Sign in to confirm your age", "auth-required"),
+        ("This content is not available in your country", "geo-restricted"),
+        ("The uploader has not made this video available in your country", "geo-restricted"),
+        ("This video is DRM protected", "drm-protected"),
+        ("Available for registered users only", "auth-required"),
+        ("This video is age-restricted; use cookies", "auth-required"),
+        ("This video is only available to channel members", "auth-required"),
+        ("Video blocked in your country", "geo-restricted"),
+        ("Video unavailable", "unavailable"),
+        ("This video is no longer available", "unavailable"),
+        ("HTTP Error 429: Too Many Requests", "temporarily-unavailable"),
+    ];
+    for (message, expected) in cases {
+        assert_eq!(classify_error(message), expected, "message: {message}");
+    }
+}
+
+#[test]
+fn youtube_bot_challenge_is_not_user_auth() {
+    for message in [
+        "Sign in to confirm you\u{2019}re not a bot. Use --cookies-from-browser",
+        "Sign in to confirm you're not a bot",
+        "Sign in to confirm you are not a bot",
+    ] {
+        assert_eq!(classify_error(message), "bot-challenge");
+    }
+}
+
+#[tokio::test]
+async fn endpoint_error_keeps_status_detail_truncation_and_type() {
+    let tmp = TempDir::new().unwrap();
+    let long_err = format!("Video unavailable {}", "x".repeat(600));
+    let state = make_state(
+        &tmp,
+        Arc::new(MockYtdlpRunner::returning_err(&long_err)),
+        Arc::new(MockThreadsFetcher::ok("")),
+    );
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(post_json(
+            "/info",
+            Some(TEST_API_KEY),
+            Some("10.8.0.1"),
+            json!({"url": "https://youtube.com/watch?v=x"}),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = json_body(resp).await;
+    assert_eq!(body["errorType"], "unavailable");
+    assert_eq!(body["detail"].as_str().unwrap().chars().count(), 500);
+}
+
+// --- Source Validation (SSRF) Tests -----------------------------------------
+
+#[tokio::test]
+async fn accepts_only_public_http_source_urls() {
+    let dns = MockDnsResolver::global_only();
+    validate_source_url("https://example.com/video", &dns)
+        .await
+        .unwrap();
+    validate_source_url("http://example.com/video", &dns)
+        .await
+        .unwrap();
+
+    for bad_url in [
+        "file:///etc/passwd",
+        "https://user:pass@example.com/video",
+        "https://localhost/video",
+        "https://localhost./video",
+        "https://127.0.0.1/video",
+        "https://[::1]/video",
+        "https://169.254.169.254/latest/meta-data",
+        "https://10.0.0.1/video",
+        "https://100.64.0.1/video",
+        "http://2130706433/",
+        "not a url",
+    ] {
+        assert!(
+            validate_source_url(bad_url, &dns).await.is_err(),
+            "expected error for {bad_url}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn hostname_resolving_to_private_ip_is_rejected() {
+    let dns = MockDnsResolver::global_only().with_entry(
+        "rebind.example",
+        Ok(vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]),
+    );
+    assert!(validate_source_url("https://rebind.example/video", &dns)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn unresolvable_hostname_is_rejected() {
+    let dns = MockDnsResolver::global_only().with_entry(
+        "nx.example",
+        Err("Name unknown".to_string()),
+    );
+    assert!(validate_source_url("https://nx.example/video", &dns)
+        .await
+        .is_err());
+}
+
+// --- Cookie Routing Tests ---------------------------------------------------
+
+#[test]
+fn routes_bilibili_global_tiktok_and_youtube_music() {
+    let cases = [
+        ("https://www.bilibili.tv/en/video/1", "bilibili"),
+        ("https://biliintl.com/video/1", "bilibili"),
+        ("https://www.tiktok.com/@u/video/1", "tiktok"),
+        ("https://music.youtube.com/watch?v=x", "youtube"),
+    ];
+    for (url, expected) in cases {
+        assert_eq!(cookie_platform(url), Some(expected));
+    }
+}
+
+#[test]
+fn threads_share_instagram_cookie_session() {
+    for url in [
+        "https://threads.net/@u/post/x",
+        "https://www.threads.com/@u/post/x",
+    ] {
+        assert_eq!(cookie_platform(url), Some("instagram"));
+    }
+}
+
+#[test]
+fn cookie_routing_uses_hostname_not_substring() {
+    assert_eq!(
+        cookie_platform("https://youtube.com.evil.test/watch?v=x"),
+        None
+    );
+}
+
+#[test]
+fn cookie_args_select_existing_platform_file() {
+    let tmp = TempDir::new().unwrap();
+    let cookie_file = tmp.path().join("tiktok.txt");
+    std::fs::write(&cookie_file, "cookies").unwrap();
+
+    assert_eq!(
+        cookie_args("https://tiktok.com/@u/video/1", tmp.path()),
+        vec![
+            "--cookies".to_string(),
+            cookie_file.to_string_lossy().into_owned()
+        ]
+    );
+    assert!(cookie_args("https://youtube.com/watch?v=1", tmp.path()).is_empty());
+}
+
+// --- Metadata & Download Response Tests -------------------------------------
+
+#[test]
+fn info_formats_are_deduplicated_capped_and_typed() {
+    let mut formats = Vec::new();
+    for height in [144, 240, 360, 480, 720, 1080, 1440, 2160, 4320] {
+        formats.push(json!({
+            "height": height,
+            "vcodec": "avc1",
+            "acodec": "none",
+            "ext": if height == 720 { "webm" } else { "mp4" },
+            "filesize": height,
+        }));
+    }
+    formats.push(json!({
+        "height": 720,
+        "vcodec": "avc1",
+        "acodec": "none",
+        "ext": "webm",
+        "filesize": 9999,
+    }));
+    formats.push(json!({
+        "vcodec": "none",
+        "acodec": "opus",
+        "ext": "webm",
+    }));
+
+    let resp = build_info_response(&json!({"title": "x", "formats": formats}));
+    let list = resp["formats"].as_array().unwrap();
+    assert_eq!(list.len(), 8);
+
+    let heights: std::collections::HashSet<i64> =
+        list.iter().map(|i| i["height"].as_i64().unwrap()).collect();
+    assert_eq!(heights.len(), 8);
+
+    let item = list.iter().find(|i| i["height"] == 720).unwrap();
+    assert_eq!(item["ext"], "webm");
+    assert_eq!(item["extension"], ".webm");
+    assert_eq!(item["mediaKind"], "video");
+    assert_eq!(item["contentType"], "video/webm");
+    assert_eq!(item["filesize"], 9999);
+    assert_eq!(resp["audio"]["extension"], ".mp3");
+    assert_eq!(resp["audio"]["mediaKind"], "audio");
+    assert_eq!(resp["audio"]["contentType"], "audio/mpeg");
+}
+
+#[test]
+fn invalid_public_base_url_keeps_relative_compatibility() {
+    let resp = download_response("tunnel", "/files/a.mp4", "x", "x.mp4", "javascript:alert(1)");
+    assert_eq!(resp["url"], "/files/a.mp4");
+}
+
+#[test]
+fn download_metadata_and_public_base_url() {
+    let resp = download_response(
+        "tunnel",
+        "/files/a.mp3",
+        "track",
+        "track.mp3",
+        "https://media.example/base/?redirect=bad",
+    );
+    assert_eq!(resp["url"], "https://media.example/base/files/a.mp3");
+    assert_eq!(resp["extension"], ".mp3");
+    assert_eq!(resp["mediaKind"], "audio");
+    assert_eq!(resp["contentType"], "audio/mpeg");
+}
+
+#[test]
+fn relative_tunnel_url_stays_relative_without_public_base() {
+    let resp = download_response("tunnel", "/files/a.mp4", "x", "x.mp4", "");
+    assert_eq!(resp["url"], "/files/a.mp4");
+}
+
+#[tokio::test]
+async fn direct_download_reports_selected_extension() {
+    let tmp = TempDir::new().unwrap();
+    let state = make_state(
+        &tmp,
+        Arc::new(MockYtdlpRunner::returning_ok(
+            "https://cdn.example/video.webm|@@|clip|@@|webm\n",
+        )),
+        Arc::new(MockThreadsFetcher::ok("")),
+    );
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(post_json(
+            "/download",
+            Some(TEST_API_KEY),
+            Some("10.8.0.1"),
+            json!({"url": "https://example.com/video", "quality": "720"}),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["status"], "redirect");
+    assert_eq!(body["filename"], "clip.webm");
+    assert_eq!(body["extension"], ".webm");
+    assert_eq!(body["contentType"], "video/webm");
+}
+
+#[tokio::test]
+async fn multiple_direct_urls_fall_back_to_server_merge_and_stream_file() {
+    let tmp = TempDir::new().unwrap();
+    let call_counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = call_counter.clone();
+
+    let runner = MockYtdlpRunner::from_fn(move |args, _| {
+        let step = counter_clone.fetch_add(1, Ordering::SeqCst);
+        if step == 0 {
+            // Multiple URLs returned -> must fall back to _download_merged.
+            Ok(YtdlpOutput {
+                stdout: "https://cdn.example/video\nhttps://cdn.example/audio|@@|clip|@@|mp4\n"
+                    .to_string(),
+                stderr: String::new(),
+            })
+        } else {
+            // Find `-o <dir>/<token>.%(ext)s` and materialize merged MP4.
+            let o_idx = args.iter().position(|a| a == "-o").unwrap();
+            let tmpl = &args[o_idx + 1];
+            let actual = PathBuf::from(tmpl.replace("%(ext)s", "mp4"));
+            std::fs::write(&actual, b"merged-mp4-bytes").unwrap();
+            Ok(YtdlpOutput {
+                stdout: format!("clip|@@|{}", actual.display()),
+                stderr: String::new(),
+            })
+        }
+    });
+
+    let state = make_state(&tmp, Arc::new(runner), Arc::new(MockThreadsFetcher::ok("")));
+    let app = build_router(state);
+
+    let resp = app
+        .clone()
+        .oneshot(post_json(
+            "/download",
+            Some(TEST_API_KEY),
+            Some("10.8.0.1"),
+            json!({"url": "https://example.com/video", "quality": "720"}),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(call_counter.load(Ordering::SeqCst), 2);
+    assert_eq!(body["status"], "tunnel");
+    let file_url = body["url"].as_str().unwrap().to_string();
+    assert!(file_url.starts_with("/files/") && file_url.ends_with(".mp4"));
+
+    // Stream served file via /files/{filename}.
+    let file_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(&file_url)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(file_resp.status(), StatusCode::OK);
+    assert_eq!(
+        file_resp.headers().get("content-type").unwrap(),
+        "video/mp4"
+    );
+    let bytes = file_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(bytes.as_ref(), b"merged-mp4-bytes");
+}
+
+#[tokio::test]
+async fn youtube_forces_server_side_merge_and_audio_cleans_up_on_error() {
+    let tmp = TempDir::new().unwrap();
+    let runner = MockYtdlpRunner::from_fn(move |args, _| {
+        let o_idx = args.iter().position(|a| a == "-o").unwrap();
+        let tmpl = &args[o_idx + 1];
+        let partial = PathBuf::from(tmpl.replace("%(ext)s", "webm"));
+        std::fs::write(&partial, b"partial-temp").unwrap();
+        Err("ffmpeg postprocessing failed".to_string())
+    });
+
+    let state = make_state(&tmp, Arc::new(runner), Arc::new(MockThreadsFetcher::ok("")));
+    let download_dir = state.config.download_dir.clone();
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(post_json(
+            "/download",
+            Some(TEST_API_KEY),
+            Some("10.8.0.1"),
+            json!({"url": "https://youtube.com/watch?v=abc", "mode": "audio"}),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    // Partial files must be unlinked on failure.
+    assert_eq!(std::fs::read_dir(&download_dir).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn invalid_quality_is_typed_unavailable() {
+    let tmp = TempDir::new().unwrap();
+    let state = make_state(
+        &tmp,
+        Arc::new(MockYtdlpRunner::returning_ok("")),
+        Arc::new(MockThreadsFetcher::ok("")),
+    );
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(post_json(
+            "/download",
+            Some(TEST_API_KEY),
+            Some("10.8.0.1"),
+            json!({"url": "https://example.com/video", "quality": "9;9"}),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = json_body(resp).await;
+    assert_eq!(body["errorType"], "unavailable");
+}
+
+// --- Threads Extractor Tests ------------------------------------------------
+
+#[tokio::test]
+async fn validates_public_threads_hosts_at_url_boundary() {
+    let dns = MockDnsResolver::global_only();
+    for ok_url in [
+        "https://threads.net/@u/post/abc",
+        "https://www.threads.com/@u/post/abc",
+        "https://threads.net/@u/t/abc",
+    ] {
+        validate_threads_url(ok_url, &dns).await.unwrap();
+    }
+
+    for bad_url in [
+        "http://threads.net/@u/post/abc",
+        "https://threads.net.evil.test/@u/post/abc",
+        "https://user:pass@threads.net/@u/post/abc",
+        "https://threads.net:444/@u/post/abc",
+        "https://threads.net/",
+        "https://threads.net/login",
+        "https://private.example/post/abc",
+    ] {
+        assert!(
+            validate_threads_url(bad_url, &dns).await.is_err(),
+            "expected error for {bad_url}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn threads_redirect_validator_rejects_non_threads_hosts() {
+    let dns = MockDnsResolver::global_only();
+    let base = Url::parse("https://threads.net/@u/post/abc").unwrap();
+    let next = HttpThreadsFetcher::validate_redirect_target("https://private.example/post/abc", &base)
+        .unwrap();
+    assert!(validate_threads_url(&next, &dns).await.is_err());
+}
+
+#[test]
+fn threads_html_parser_caps_media_at_eight() {
+    let carousel: Vec<Value> = (0..100)
+        .map(|i| json!({"image_url": format!("https://cdn.example/{i}.jpg")}))
+        .collect();
+    let html = format!(
+        r#"<script type="application/json">{}</script>"#,
+        json!({"carousel": carousel})
+    );
+    let parsed = parse_threads_html(&html);
+    assert!(parsed.media.len() <= 8);
+}
+
+#[test]
+fn open_graph_media_kind_does_not_depend_on_url_extension() {
+    let parsed = parse_threads_html(
+        r#"<meta property="og:video" content="https://cdn.example/asset?id=v"><meta property="og:image" content="https://cdn.example/asset?id=i">"#,
+    );
+    let kinds: Vec<&str> = parsed.media.iter().map(|m| m.media_kind.as_str()).collect();
+    assert_eq!(kinds, vec!["video", "image"]);
+}
+
+#[test]
+fn hydration_video_precedes_thumbnail_without_og_video() {
+    let payload = json!({
+        "video_versions": [{"url": "https://cdn.example/asset?id=video"}],
+        "image_versions2": {"candidates": [{"url": "https://cdn.example/asset?id=image"}]}
+    });
+    let html = format!(
+        r#"<meta property="og:image" content="https://cdn.example/thumb"><script type="application/json">{payload}</script>"#
+    );
+    let parsed = parse_threads_html(&html);
+    assert_eq!(parsed.media[0].media_kind, "video");
+    assert_eq!(parsed.media[0].extension, ".mp4");
+    assert_eq!(parsed.media[1].media_kind, "image");
+    assert_eq!(parsed.media[1].extension, ".jpg");
+}
+
+#[test]
+fn parses_open_graph_and_hydration_media_offline() {
+    let parsed = parse_threads_html(THREADS_HTML);
+    assert_eq!(parsed.title, "Public thread");
+    assert_eq!(parsed.description, "A public post");
+    assert_eq!(parsed.thumbnail, "https://cdn.example/thumb.jpg");
+
+    let pairs: Vec<(&str, &str)> = parsed
+        .media
+        .iter()
+        .map(|m| (m.url.as_str(), m.media_kind.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("https://cdn.example/video.mp4", "video"),
+            ("https://cdn.example/alternate.mp4", "video"),
+            ("https://cdn.example/thumb.jpg", "image"),
+            ("https://cdn.example/photo.jpg", "image"),
+            ("https://cdn.example/alternate.jpg", "image"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn threads_info_uses_public_extractor_without_ytdlp() {
+    let tmp = TempDir::new().unwrap();
+    let runner = MockYtdlpRunner::returning_ok("{}");
+    let calls = runner.calls.clone();
+    let state = make_state(
+        &tmp,
+        Arc::new(runner),
+        Arc::new(MockThreadsFetcher::ok(THREADS_HTML)),
+    );
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(post_json(
+            "/info",
+            Some(TEST_API_KEY),
+            Some("10.8.0.1"),
+            json!({"url": "https://threads.net/@u/post/abc"}),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let body = json_body(resp).await;
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["experimentalExtractor"], "threads-public");
+    assert_eq!(body["formats"][0]["extension"], ".mp4");
+    assert_eq!(body["formats"][0]["quality"], "Video 1");
+    assert_eq!(body["formats"][0]["height"], 1);
+    assert_eq!(body["formats"][1]["mediaKind"], "video");
+    assert_eq!(body["formats"][2]["mediaKind"], "image");
+}
+
+#[tokio::test]
+async fn threads_download_returns_selected_and_default_public_media() {
+    let tmp = TempDir::new().unwrap();
+    let state = make_state(
+        &tmp,
+        Arc::new(MockYtdlpRunner::returning_ok("")),
+        Arc::new(MockThreadsFetcher::ok(THREADS_HTML)),
+    );
+    let app = build_router(state);
+
+    // Selected index 3
+    let resp3 = app
+        .clone()
+        .oneshot(post_json(
+            "/download",
+            Some(TEST_API_KEY),
+            Some("10.8.0.1"),
+            json!({"url": "https://threads.com/@u/post/abc", "quality": "3"}),
+        ))
+        .await
+        .unwrap();
+    let body3 = json_body(resp3).await;
+    assert_eq!(body3["url"], "https://cdn.example/thumb.jpg");
+    assert_eq!(body3["mediaKind"], "image");
+
+    // Default quality (720 -> index 0)
+    let resp1 = app
+        .oneshot(post_json(
+            "/download",
+            Some(TEST_API_KEY),
+            Some("10.8.0.1"),
+            json!({"url": "https://threads.com/@u/post/abc"}),
+        ))
+        .await
+        .unwrap();
+    let body1 = json_body(resp1).await;
+    assert_eq!(body1["status"], "redirect");
+    assert_eq!(body1["url"], "https://cdn.example/video.mp4");
+    assert_eq!(body1["mediaKind"], "video");
+    assert_eq!(body1["contentType"], "video/mp4");
+}
+
+#[tokio::test]
+async fn threads_invalid_media_selection_is_typed_unavailable() {
+    let tmp = TempDir::new().unwrap();
+    let state = make_state(
+        &tmp,
+        Arc::new(MockYtdlpRunner::returning_ok("")),
+        Arc::new(MockThreadsFetcher::ok(THREADS_HTML)),
+    );
+    let app = build_router(state);
+
+    for bad_quality in ["99", "0"] {
+        let resp = app
+            .clone()
+            .oneshot(post_json(
+                "/download",
+                Some(TEST_API_KEY),
+                Some("10.8.0.1"),
+                json!({"url": "https://threads.net/@u/post/abc", "quality": bad_quality}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = json_body(resp).await;
+        assert_eq!(body["errorType"], "unavailable");
+    }
+}
+
+#[tokio::test]
+async fn threads_fetch_failure_is_typed_temporarily_unavailable() {
+    let tmp = TempDir::new().unwrap();
+    let state = make_state(
+        &tmp,
+        Arc::new(MockYtdlpRunner::returning_ok("")),
+        Arc::new(MockThreadsFetcher::err("Threads fetch failed")),
+    );
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(post_json(
+            "/info",
+            Some(TEST_API_KEY),
+            Some("10.8.0.1"),
+            json!({"url": "https://threads.net/@u/post/abc"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = json_body(resp).await;
+    assert_eq!(body["errorType"], "temporarily-unavailable");
+}
+
+#[tokio::test]
+async fn threads_oversized_response_is_rejected() {
+    let dns = MockDnsResolver::global_only();
+    let fetcher = MockThreadsFetcher::err("Threads response too large");
+    let err = extract_threads("https://threads.net/@u/post/abc", &dns, &fetcher)
+        .await
+        .unwrap_err();
+    assert!(err.contains("Threads temporarily unavailable"));
+    assert!(err.contains("too large"));
+}
+
+// --- Auth, Rate Limiting, Health & /files Security Tests --------------------
+
+#[tokio::test]
+async fn missing_or_wrong_api_key_returns_401() {
+    let tmp = TempDir::new().unwrap();
+    let state = make_state(
+        &tmp,
+        Arc::new(MockYtdlpRunner::returning_ok("{}")),
+        Arc::new(MockThreadsFetcher::ok("")),
+    );
+    let app = build_router(state);
+
+    let missing = app
+        .clone()
+        .oneshot(post_json(
+            "/info",
+            None,
+            Some("10.8.0.1"),
+            json!({"url": "https://example.com/v"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(json_body(missing).await["detail"], "Invalid API key");
+
+    let wrong = app
+        .oneshot(post_json(
+            "/download",
+            Some("wrong-key"),
+            Some("10.8.0.1"),
+            json!({"url": "https://example.com/v"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(json_body(wrong).await["detail"], "Invalid API key");
+}
+
+#[tokio::test]
+async fn rate_limiting_is_enforced_per_ip_via_xff() {
+    let tmp = TempDir::new().unwrap();
+    let state = make_state(
+        &tmp,
+        Arc::new(MockYtdlpRunner::returning_ok(r#"{"title":"t","formats":[]}"#)),
+        Arc::new(MockThreadsFetcher::ok("")),
+    );
+    let app = build_router(state);
+
+    for _ in 0..40 {
+        let ok = app
+            .clone()
+            .oneshot(post_json(
+                "/info",
+                Some(TEST_API_KEY),
+                Some("198.51.100.10"),
+                json!({"url": "https://example.com/v"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+    }
+
+    let throttled = app
+        .clone()
+        .oneshot(post_json(
+            "/info",
+            Some(TEST_API_KEY),
+            Some("198.51.100.10"),
+            json!({"url": "https://example.com/v"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        json_body(throttled).await["detail"],
+        "Terlalu banyak permintaan, coba lagi nanti"
+    );
+
+    // Separate client IP remains unthrottled.
+    let other_ip = app
+        .oneshot(post_json(
+            "/info",
+            Some(TEST_API_KEY),
+            Some("198.51.100.11"),
+            json!({"url": "https://example.com/v"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(other_ip.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn youtube_nocookie_forces_server_side_merge() {
+    let tmp = TempDir::new().unwrap();
+    let runner = MockYtdlpRunner::from_fn(move |args, _| {
+        assert!(args.iter().any(|a| a == "--merge-output-format"));
+        let o_idx = args.iter().position(|a| a == "-o").unwrap();
+        let tmpl = &args[o_idx + 1];
+        let actual = PathBuf::from(tmpl.replace("%(ext)s", "mp4"));
+        std::fs::write(&actual, b"nocookie-mp4").unwrap();
+        Ok(YtdlpOutput {
+            stdout: format!("Embed Clip|@@|{}", actual.display()),
+            stderr: String::new(),
+        })
+    });
+
+    let state = make_state(&tmp, Arc::new(runner), Arc::new(MockThreadsFetcher::ok("")));
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(post_json(
+            "/download",
+            Some(TEST_API_KEY),
+            Some("10.8.0.12"),
+            json!({"url": "https://www.youtube-nocookie.com/embed/abc", "quality": "720p"}),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["status"], "tunnel");
+    assert_eq!(body["filename"], "Embed Clip.mp4");
+}
+
+#[tokio::test]
+async fn files_endpoint_enforces_uuid_whitelist_and_serves_valid_media() {
+    let tmp = TempDir::new().unwrap();
+    let state = make_state(
+        &tmp,
+        Arc::new(MockYtdlpRunner::returning_ok("")),
+        Arc::new(MockThreadsFetcher::ok("")),
+    );
+    let dir = state.config.download_dir.clone();
+    let valid_mp3 = "0123456789abcdef0123456789abcdef.mp3";
+    let empty_mp4 = "fedcba9876543210fedcba9876543210.mp4";
+    std::fs::write(dir.join(valid_mp3), b"mp3-bytes").unwrap();
+    std::fs::write(dir.join(empty_mp4), b"").unwrap();
+    std::fs::write(dir.join("not-a-uuid.mp4"), b"nope").unwrap();
+
+    let app = build_router(state);
+
+    for bad_path in [
+        "/files/../secret.mp4",
+        "/files/not-a-uuid.mp4",
+        &format!("/files/{empty_mp4}"),
+        "/files/0123456789abcdef0123456789abcdef.txt",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(bad_path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "path: {bad_path}");
+    }
+
+    let ok_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/files/{valid_mp3}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(ok_resp.headers().get("content-type").unwrap(), "audio/mpeg");
+    let body = ok_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body.as_ref(), b"mp3-bytes");
+}
+
+#[tokio::test]
+async fn health_endpoint_works_without_api_key() {
+    let tmp = TempDir::new().unwrap();
+    let state = make_state(
+        &tmp,
+        Arc::new(MockYtdlpRunner::returning_ok("")),
+        Arc::new(MockThreadsFetcher::ok("")),
+    );
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["ytdlp_version"], "2026.01.01");
+    assert_eq!(body["ffmpeg_available"], true);
+    assert_eq!(body["deno_available"], true);
+    assert_eq!(body["active_downloads"], 0);
+    assert_eq!(body["max_concurrent_downloads"], 4);
+}
+
+// --- Hardening, Concurrency, Cache, Range & HLS Tests -----------------------
+
+#[test]
+fn extended_platform_cookie_routes_and_instagram_wait_error() {
+    assert_eq!(
+        cookie_platform("https://www.youtube-nocookie.com/embed/abc"),
+        Some("youtube")
+    );
+    assert_eq!(cookie_platform("https://instagr.am/p/xyz"), Some("instagram"));
+    assert_eq!(cookie_platform("https://fb.com/watch/?v=1"), Some("facebook"));
+    assert_eq!(cookie_platform("https://b23.tv/abc123"), Some("bilibili"));
+
+    assert_eq!(
+        classify_error("Instagram API: Please wait a few minutes before you try again."),
+        "temporarily-unavailable"
+    );
+    assert!(is_manifest_stream_url("https://video.twimg.com/ext_tw_video/1/pu/pl/master.m3u8?tag=12"));
+    assert!(is_manifest_stream_url("https://cdn.example/stream/manifest.mpd"));
+    assert!(!is_manifest_stream_url("https://cdn.example/video.mp4"));
+    assert_eq!(sanitize_title("  Hello\r\n\tWorld  ", "fallback"), "Hello World");
+}
+
+#[tokio::test]
+async fn hls_manifest_direct_url_falls_back_to_server_merge() {
+    let tmp = TempDir::new().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+
+    let runner = MockYtdlpRunner::from_fn(move |args, _| {
+        let step = calls_ref.fetch_add(1, Ordering::SeqCst);
+        if step == 0 {
+            Ok(YtdlpOutput {
+                stdout: "https://video.twimg.com/ext/pl/master.m3u8?tag=12|@@|tweet clip|@@|mp4\n"
+                    .to_string(),
+                stderr: String::new(),
+            })
+        } else {
+            let o_idx = args.iter().position(|a| a == "-o").unwrap();
+            let tmpl = &args[o_idx + 1];
+            let actual = PathBuf::from(tmpl.replace("%(ext)s", "mp4"));
+            std::fs::write(&actual, b"remuxed-mp4").unwrap();
+            Ok(YtdlpOutput {
+                stdout: format!("tweet clip|@@|{}", actual.display()),
+                stderr: String::new(),
+            })
+        }
+    });
+
+    let state = make_state(&tmp, Arc::new(runner), Arc::new(MockThreadsFetcher::ok("")));
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(post_json(
+            "/download",
+            Some(TEST_API_KEY),
+            Some("10.8.0.5"),
+            json!({"url": "https://x.com/user/status/123", "quality": "720"}),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(body["status"], "tunnel");
+    assert_eq!(body["filename"], "tweet clip.mp4");
+}
+
+#[tokio::test]
+async fn info_cache_avoids_duplicate_ytdlp_and_does_not_cache_errors() {
+    let tmp = TempDir::new().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+
+    let runner = MockYtdlpRunner::from_fn(move |_, _| {
+        let idx = calls_ref.fetch_add(1, Ordering::SeqCst);
+        if idx == 0 {
+            Err("Video unavailable".to_string())
+        } else {
+            Ok(YtdlpOutput {
+                stdout: r#"{"title":"Cached Video","formats":[]}"#.to_string(),
+                stderr: String::new(),
+            })
+        }
+    });
+
+    let state = make_state(&tmp, Arc::new(runner), Arc::new(MockThreadsFetcher::ok("")));
+    let app = build_router(state);
+
+    // 1st call fails -> must NOT be cached
+    let err_resp = app
+        .clone()
+        .oneshot(post_json(
+            "/info",
+            Some(TEST_API_KEY),
+            Some("10.8.0.6"),
+            json!({"url": "https://youtube.com/watch?v=cache1"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(err_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    // 2nd call succeeds and populates cache
+    let ok1 = app
+        .clone()
+        .oneshot(post_json(
+            "/info",
+            Some(TEST_API_KEY),
+            Some("10.8.0.6"),
+            json!({"url": "https://youtube.com/watch?v=cache1"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ok1.status(), StatusCode::OK);
+    assert_eq!(json_body(ok1).await["title"], "Cached Video");
+
+    // 3rd call hits cache -> yt-dlp run count stays 2
+    let ok2 = app
+        .oneshot(post_json(
+            "/info",
+            Some(TEST_API_KEY),
+            Some("10.8.0.6"),
+            json!({"url": "https://youtube.com/watch?v=cache1"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ok2.status(), StatusCode::OK);
+    assert_eq!(json_body(ok2).await["title"], "Cached Video");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn concurrency_saturation_returns_503_temporarily_unavailable() {
+    let tmp = TempDir::new().unwrap();
+    let mut state_inner = Arc::try_unwrap(make_state(
+        &tmp,
+        Arc::new(MockYtdlpRunner::returning_ok("")),
+        Arc::new(MockThreadsFetcher::ok("")),
+    ))
+    .ok()
+    .unwrap();
+    state_inner.config.queue_wait_timeout_secs = 1;
+    let permit = state_inner.download_semaphore.clone().acquire_many_owned(4).await.unwrap();
+    let app = build_router(Arc::new(state_inner));
+
+    let resp = app
+        .oneshot(post_json(
+            "/download",
+            Some(TEST_API_KEY),
+            Some("10.8.0.7"),
+            json!({"url": "https://example.com/video", "quality": "720"}),
+        ))
+        .await
+        .unwrap();
+
+    drop(permit);
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = json_body(resp).await;
+    assert_eq!(body["errorType"], "temporarily-unavailable");
+}
+
+#[tokio::test]
+async fn files_endpoint_supports_http_range_requests_and_416() {
+    let tmp = TempDir::new().unwrap();
+    let state = make_state(
+        &tmp,
+        Arc::new(MockYtdlpRunner::returning_ok("")),
+        Arc::new(MockThreadsFetcher::ok("")),
+    );
+    let webm_name = "0123456789abcdef0123456789abcdef.webm";
+    std::fs::write(state.config.download_dir.join(webm_name), b"0123456789abcdef").unwrap();
+    let app = build_router(state);
+
+    // Partial slice 0-3
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/files/{webm_name}"))
+                .header("range", "bytes=0-3")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r1.headers().get("content-type").unwrap(), "video/webm");
+    assert_eq!(r1.headers().get("accept-ranges").unwrap(), "bytes");
+    assert_eq!(r1.headers().get("content-range").unwrap(), "bytes 0-3/16");
+    assert_eq!(r1.headers().get("content-length").unwrap(), "4");
+    assert_eq!(r1.into_body().collect().await.unwrap().to_bytes().as_ref(), b"0123");
+
+    // Suffix -4
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/files/{webm_name}"))
+                .header("range", "bytes=-4")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r2.headers().get("content-range").unwrap(), "bytes 12-15/16");
+    assert_eq!(r2.into_body().collect().await.unwrap().to_bytes().as_ref(), b"cdef");
+
+    // Out-of-bounds range -> 416
+    let r3 = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/files/{webm_name}"))
+                .header("range", "bytes=100-200")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(r3.headers().get("content-range").unwrap(), "bytes */16");
+}
+
+#[tokio::test]
+async fn rate_limiter_evicts_expired_buckets_and_sweep_removes_stale_files() {
+    let limiter = RateLimiter::default();
+    assert!(limiter.check("1.1.1.1", "info", 5, 0));
+    assert_eq!(limiter.len(), 1);
+    limiter.prune_stale();
+    assert_eq!(limiter.len(), 0);
+
+    let tmp = TempDir::new().unwrap();
+    let old_file = tmp.path().join("old.part");
+    std::fs::write(&old_file, b"stale").unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let removed = sweep_expired_downloads(tmp.path(), Duration::from_millis(20)).await;
+    assert_eq!(removed, 1);
+    assert!(!old_file.exists());
+}
