@@ -28,4 +28,67 @@ void main() {
     expect(abiApkFileName(['x86_64']), 'app-x86_64-release.apk');
     expect(abiApkFileName([]), 'app-arm64-v8a-release.apk'); // fallback
   });
+
+  test('candidateApkFileNames orders versioned before legacy and strips build',
+      () {
+    expect(
+      candidateApkFileNames(['arm64-v8a'], '1.14.23+51'),
+      ['el-saver-v1.14.23-arm64.apk', 'app-arm64-v8a-release.apk'],
+    );
+    expect(
+      candidateApkFileNames(['armeabi-v7a'], 'v1.14.23'),
+      ['el-saver-v1.14.23-armeabi-v7a.apk', 'app-armeabi-v7a-release.apk'],
+    );
+    expect(
+      candidateApkFileNames(['x86_64'], '1.14.23'),
+      ['el-saver-v1.14.23-x86_64.apk', 'app-x86_64-release.apk'],
+    );
+    expect(
+      candidateApkFileNames([], '1.14.23'),
+      ['el-saver-v1.14.23-arm64.apk', 'app-arm64-v8a-release.apk'],
+    );
+  });
+
+  test('resolveApkDownloadUrl selects versioned, falls back to legacy, skips 404 ABI',
+      () async {
+    const base = 'https://github.com/ekalliptus/el-saver/releases/download/v1.14.23';
+
+    final versioned = await UpdateService.resolveApkDownloadUrl(
+      base: base,
+      legacy: '',
+      supportedAbis: ['arm64-v8a'],
+      versionName: '1.14.23+51',
+      headStatusProbe: (url) async =>
+          url.endsWith('el-saver-v1.14.23-arm64.apk') ? 200 : 404,
+    );
+    expect(versioned, '$base/el-saver-v1.14.23-arm64.apk');
+
+    final legacyFallback = await UpdateService.resolveApkDownloadUrl(
+      base: base,
+      legacy: '',
+      supportedAbis: ['armeabi-v7a'],
+      versionName: '1.14.23',
+      headStatusProbe: (url) async =>
+          url.endsWith('app-armeabi-v7a-release.apk') ? 200 : 404,
+    );
+    expect(legacyFallback, '$base/app-armeabi-v7a-release.apk');
+
+    final missingAbi = await UpdateService.resolveApkDownloadUrl(
+      base: base,
+      legacy: '',
+      supportedAbis: ['x86_64'],
+      versionName: '1.14.23',
+      headStatusProbe: (_) async => 404,
+    );
+    expect(missingAbi, '');
+
+    final offlineFallback = await UpdateService.resolveApkDownloadUrl(
+      base: base,
+      legacy: '',
+      supportedAbis: ['arm64-v8a'],
+      versionName: '1.14.23',
+      headStatusProbe: (_) async => null,
+    );
+    expect(offlineFallback, '$base/el-saver-v1.14.23-arm64.apk');
+  });
 }

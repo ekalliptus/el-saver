@@ -93,11 +93,12 @@ class _PremiumDialogState extends State<_PremiumDialog> {
           else ...[
             const Text(
               'Dapatkan akses tanpa iklan dan dukung pengembangan aplikasi '
-              'dengan satu kali pembelian lisensi:',
+              'dengan pilihan paket fleksibel:',
             ),
             const SizedBox(height: 8),
             const _BenefitRow('Tanpa iklan, fokus download'),
-            const _BenefitRow('Aktif selamanya di perangkat ini'),
+            const _BenefitRow(
+                'Pilihan masa aktif 30 hari, 365 hari, atau selamanya (1 perangkat)'),
             const _BenefitRow('Mendukung update fitur berikutnya'),
             const SizedBox(height: 16),
             SizedBox(

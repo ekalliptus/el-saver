@@ -4,6 +4,21 @@ import '../../../../core/utils/app_strings.dart';
 import '../../domain/entities/download_item.dart';
 
 class DownloadErrorClassifier {
+  static bool isRateLimited(String rawMessage) {
+    final message = rawMessage.toLowerCase();
+    return message.contains('http error 429') ||
+        message.contains('429: too many requests') ||
+        message.contains('too many requests') ||
+        message.contains('rate limit') ||
+        message.contains('rate-limit') ||
+        message.contains('terlalu banyak permintaan') ||
+        message.contains('please wait a few minutes') ||
+        (message.contains('429') &&
+            (message.contains('limit') ||
+                message.contains('many requests') ||
+                message.contains('dibatasi')));
+  }
+
   static Failure classify(String rawMessage, String sourceUrl,
       {String sourceCode = ''}) {
     final message = rawMessage.toLowerCase();
@@ -11,6 +26,12 @@ class DownloadErrorClassifier {
     final platform = detected == SocialPlatform.youtubeMusic
         ? SocialPlatform.youtube
         : detected;
+
+    if (isRateLimited(message)) {
+      return TooManyRequestsFailure(
+        message: AppStrings.rateLimitedMessage(_name(platform)),
+      );
+    }
 
     final excluded = message.contains('not a bot') ||
         message.contains('prove that it') ||
@@ -37,9 +58,9 @@ class DownloadErrorClassifier {
       message.contains('login page') ||
       message.contains('private account') ||
       message.contains('requires authentication') ||
-      message.contains('429: too many requests') ||
-      message.contains('error.api.fetch.empty') ||
-      message.contains('cannot access content');
+      message.contains('age-restricted') ||
+      message.contains('members-only') ||
+      message.contains('members only');
 
   static String _name(SocialPlatform platform) =>
       DownloadItem.platformNameOf(platform);

@@ -1,12 +1,10 @@
 
-import 'dart:io';
-
-
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
 import '../utils/app_strings.dart';
 import 'app_readiness.dart';
-import 'package:flutter/widgets.dart';
 
 /// System-tray notifications for in-app events (download progress/complete,
 /// update available). Independent of FCM — works fully offline.
@@ -18,6 +16,15 @@ class LocalNotificationService {
       FlutterLocalNotificationsPlugin();
   bool _initialized = false;
 
+  @visibleForTesting
+  Future<void> Function()? testPluginInitialize;
+
+  @visibleForTesting
+  void resetForTest() {
+    _initialized = false;
+    testPluginInitialize = null;
+  }
+
   Future<void> initialize() async {
     if (_initialized) return;
     // The Android 13+ permission prompt must never appear over the splash /
@@ -25,18 +32,17 @@ class LocalNotificationService {
     // (the only notification producers) also only start from the main shell.
     await AppReadiness.waitUntilReady();
     try {
-      await _plugin.initialize(
-        const InitializationSettings(
-          android: AndroidInitializationSettings('@drawable/ic_stat_elsaver'),
-        ),
-      );
-      if (Platform.isAndroid) {
-        // Best-effort Android 13+ prompt; the first-launch setup flow and
-        // FCM already asked, so this is normally an instant no-op.
-        final android = _plugin.resolvePlatformSpecificImplementation<
-            AndroidFlutterLocalNotificationsPlugin>();
-        await android?.requestNotificationsPermission();
+      if (testPluginInitialize != null) {
+        await testPluginInitialize!();
+      } else {
+        await _plugin.initialize(
+          const InitializationSettings(
+            android: AndroidInitializationSettings('@drawable/ic_stat_elsaver'),
+          ),
+        );
       }
+      // PermissionService owns Android 13+ notification permission requests so
+      // initializing local notifications never re-prompts or races setup/FCM.
       _initialized = true;
     } catch (e) {
       debugPrint('[LocalNotif] init failed: $e');

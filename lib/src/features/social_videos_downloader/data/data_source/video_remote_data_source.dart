@@ -39,12 +39,25 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
   Future<VideoModel> getVideo(String videoLink) async {
     // Collect the first meaningful failure so the final error is useful.
     Object? relevantFailure;
+    TooManyRequestsFailure? rateLimitFailure;
     AuthRequiredFailure? authFailure;
     void recordFailure(Object e) {
       relevantFailure ??= e;
+      if (e is TooManyRequestsFailure) {
+        rateLimitFailure ??= e;
+        return;
+      }
+      if (e is AuthRequiredFailure) {
+        authFailure ??= e;
+        return;
+      }
       final classified =
           DownloadErrorClassifier.classify(e.toString(), videoLink);
-      if (classified is AuthRequiredFailure) authFailure ??= classified;
+      if (classified is TooManyRequestsFailure) {
+        rateLimitFailure ??= classified;
+      } else if (classified is AuthRequiredFailure) {
+        authFailure ??= classified;
+      }
     }
 
     // Build the extractor candidates in an order tuned to the platform, so we
@@ -59,6 +72,8 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
     } catch (e) {
       recordFailure(e);
       developer.log('Primary extractor failed: $e', name: 'VideoAPI');
+      // Never hammer fallbacks or repeat requests once rate-limited (429).
+      if (rateLimitFailure != null) throw rateLimitFailure!;
     }
 
     // 2) Race the rest in parallel — take the first that returns a usable
@@ -74,6 +89,7 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
       }
     }
 
+    if (rateLimitFailure != null) throw rateLimitFailure!;
     if (authFailure != null) throw authFailure!;
     if (relevantFailure != null) {
       developer.log('Final extractor failure: $relevantFailure',
@@ -97,8 +113,20 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
   /// (run alone, fast); the remainder are raced in parallel as fallbacks.
   List<Future<VideoModel> Function()> _extractorsFor(String url) {
     Future<VideoModel> tikwm() => _tryGetVideoFromTikwm(url);
-    Future<VideoModel> ytInfo() => _tryGetVideoInfoFromYtdlp(url);
-    Future<VideoModel> ytFull() => _tryGetVideoFromYtdlp(url);
+    Future<VideoModel> ytSequential() async {
+      try {
+        final info = await _tryGetVideoInfoFromYtdlp(url);
+        if (info.success && info.videoLinks.isNotEmpty) return info;
+      } catch (e) {
+        if (e is TooManyRequestsFailure || e is AuthRequiredFailure) rethrow;
+        if (DownloadErrorClassifier.classify(e.toString(), url)
+            is TooManyRequestsFailure) {
+          rethrow;
+        }
+      }
+      return _tryGetVideoFromYtdlp(url);
+    }
+
     final cobalt = <Future<VideoModel> Function()>[
       for (final instance in ApiConfig.cobaltInstances)
         () => _tryGetVideoFromCobalt(instance, url),
@@ -106,20 +134,20 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
 
     if (_isTikTokUrl(url) && ApiConfig.useTikwmFallback) {
       // TikTok: TikWM is fastest & watermark-free; fall back to cobalt/yt-dlp.
-      return [tikwm, ...cobalt, ytInfo, ytFull];
+      return [tikwm, ...cobalt, ytSequential];
     }
     if (_isYoutubeUrl(url)) {
       // YouTube: yt-dlp /info gives real qualities; cobalt as backup.
-      return [ytInfo, ...cobalt, ytFull];
+      return [ytSequential, ...cobalt];
     }
     if (_isLoginGatedUrl(url)) {
       // Stories / private content: Cobalt returns link.invalid, only yt-dlp
       // with synced cookies can extract these. Try yt-dlp first.
-      return [ytInfo, ytFull, ...cobalt];
+      return [ytSequential, ...cobalt];
     }
     // Instagram/Threads/Twitter/X/Facebook/Bilibili.tv: cobalt (with synced
     // cookies) first, then yt-dlp. Primary = first cobalt instance.
-    return [...cobalt, ytInfo, ytFull];
+    return [...cobalt, ytSequential];
   }
 
   /// Runs [tasks] concurrently and completes with the first usable result.
@@ -212,6 +240,13 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
     if (status == "error") {
       final error = data["error"];
       final code = error is Map ? error["code"]?.toString() : error?.toString();
+      if (code != null &&
+          (code.toLowerCase().contains("rate") || code.contains("429"))) {
+        final platformName = DownloadItem.platformNameOf(
+            DownloadItem.detectPlatform(videoLink));
+        throw TooManyRequestsFailure(
+            message: AppStrings.rateLimitedMessage(platformName));
+      }
       if (code != null && code.contains("youtube.login")) {
         throw Exception(AppStrings.cobaltYoutubeAuthRequired);
       }
@@ -350,21 +385,35 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
         data: data,
       );
     } on DioException catch (error) {
+      final targetUrl = data['url']?.toString() ?? '';
+      final platform = DownloadItem.detectPlatform(targetUrl);
+      if (error.response?.statusCode == 429) {
+        throw TooManyRequestsFailure(
+          message: AppStrings.rateLimitedMessage(
+              DownloadItem.platformNameOf(platform)),
+        );
+      }
       final body = error.response?.data;
       if (body is Map) {
+        final detail = body['detail']?.toString() ?? '';
+        if (DownloadErrorClassifier.isRateLimited(detail)) {
+          throw TooManyRequestsFailure(
+            message: AppStrings.rateLimitedMessage(
+                DownloadItem.platformNameOf(platform)),
+          );
+        }
         // Trust the server's own classification: a substring guess on the
         // client misses half the auth-required variants (private video,
         // members-only, ...) and never opens the cookie login flow.
         if (body['errorType']?.toString() == 'auth-required') {
           throw AuthRequiredFailure(
-            platform: DownloadItem.detectPlatform(
-                data['url']?.toString() ?? ''),
+            platform: platform,
             sourceCode: 'ytdlp',
-            message: body['detail']?.toString() ?? '',
+            message: detail,
           );
         }
         if (body['detail'] != null) {
-          throw Exception(body['detail'].toString());
+          throw Exception(detail);
         }
       }
       rethrow;

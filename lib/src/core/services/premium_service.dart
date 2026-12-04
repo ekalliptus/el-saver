@@ -12,12 +12,39 @@ import '../utils/api_config.dart';
 /// server. The license binds to the device's Android ID; the flag is cached
 /// locally (secure storage) and re-verified against the server on startup.
 class PremiumService {
-  PremiumService();
+  PremiumService({
+    @visibleForTesting Dio? dio,
+    @visibleForTesting Future<String?> Function(String key)? readStorage,
+    @visibleForTesting
+    Future<void> Function(String key, String value)? writeStorage,
+    @visibleForTesting Future<String?> Function()? resolveDeviceId,
+    @visibleForTesting DateTime Function()? clock,
+  })  : _dioOverride = dio,
+        _readStorageOverride = readStorage,
+        _writeStorageOverride = writeStorage,
+        _resolveDeviceIdOverride = resolveDeviceId,
+        _clock = clock ?? (() => DateTime.now().toUtc());
 
   static const _storage = FlutterSecureStorage();
   static const _licenseStorageKey = 'premium_license';
   static const _deviceIdKey = 'premium_device_id';
   static const _deviceIdChannel = MethodChannel('device_id');
+
+  final Dio? _dioOverride;
+  final Future<String?> Function(String key)? _readStorageOverride;
+  final Future<void> Function(String key, String value)? _writeStorageOverride;
+  final Future<String?> Function()? _resolveDeviceIdOverride;
+  final DateTime Function() _clock;
+
+  Future<String?> _readKey(String key) =>
+      _readStorageOverride != null
+          ? _readStorageOverride(key)
+          : _storage.read(key: key);
+
+  Future<void> _writeKey(String key, String value) =>
+      _writeStorageOverride != null
+          ? _writeStorageOverride(key, value)
+          : _storage.write(key: key, value: value);
 
   static const _redeemUrl = '${ApiConfig.cookieSyncUrl}/premium/redeem';
   static const _verifyUrl = '${ApiConfig.cookieSyncUrl}/premium/verify';
@@ -35,7 +62,7 @@ class PremiumService {
 
   Future<void> initialize() async {
     try {
-      _licenseKey = await _storage.read(key: _licenseStorageKey);
+      _licenseKey = await _readKey(_licenseStorageKey);
       _isPremium = _licenseKey != null;
       _deviceId = await _resolveDeviceId();
     } catch (e) {
@@ -50,6 +77,7 @@ class PremiumService {
   /// null on Android; the server's legacy_device_id migration covers
   /// transitions when the id changes.
   Future<String?> _resolveDeviceId() async {
+    if (_resolveDeviceIdOverride != null) return _resolveDeviceIdOverride();
     if (!Platform.isAndroid) return null;
     String? current;
     try {
@@ -240,16 +268,37 @@ class PremiumService {
     }
   }
 
+  /// Validates a `/premium/trial` payload: an expired trial still returns its
+  /// `trial_key` from the server for audit/idempotency, so only `status ==
+  /// 'active'` (and a non-expired `expires_at` when present) grants Premium.
+  @visibleForTesting
+  static bool isActiveTrialResponse(dynamic data, {DateTime? now}) {
+    if (data is! Map) return false;
+    final key = data['trial_key'];
+    if (key is! String || key.isEmpty) return false;
+    final status = data['status']?.toString().trim().toLowerCase();
+    if (status != 'active') return false;
+    final expiresRaw = data['expires_at']?.toString().trim();
+    if (expiresRaw != null && expiresRaw.isNotEmpty) {
+      final expiresAt = DateTime.tryParse(expiresRaw);
+      if (expiresAt == null) return false;
+      final reference = (now ?? DateTime.now()).toUtc();
+      if (!expiresAt.toUtc().isAfter(reference)) return false;
+    }
+    return true;
+  }
+
   /// Claims the one-time 3-day free trial for this device. Returns true
-  /// when the device is premium afterwards (trial just granted & saved).
+  /// when the device is premium afterwards (active trial granted & saved).
   Future<bool> startTrial() async {
     _deviceId ??= await _resolveDeviceId();
     if (_deviceId == null) return false;
     try {
-      final dio = Dio(BaseOptions(
-        connectTimeout: const Duration(seconds: 10),
-        receiveTimeout: const Duration(seconds: 10),
-      ));
+      final dio = _dioOverride ??
+          Dio(BaseOptions(
+            connectTimeout: const Duration(seconds: 10),
+            receiveTimeout: const Duration(seconds: 10),
+          ));
       final response = await dio.post(
         _trialUrl,
         options: Options(headers: {'X-Api-Key': ApiConfig.backendApiKey}),
@@ -258,9 +307,9 @@ class PremiumService {
           if (_legacyDeviceId != null) 'legacy_device_id': _legacyDeviceId,
         },
       );
-      final key = response.data is Map ? response.data['trial_key'] : null;
-      if (key is String && key.isNotEmpty) {
-        await _storage.write(key: _licenseStorageKey, value: key);
+      if (isActiveTrialResponse(response.data, now: _clock())) {
+        final key = (response.data as Map)['trial_key'] as String;
+        await _writeKey(_licenseStorageKey, key);
         _licenseKey = key;
         _isPremium = true;
         return true;

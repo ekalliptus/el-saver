@@ -10,6 +10,7 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:el_saver/src/container_injector.dart' show sl;
 import 'package:el_saver/src/core/media_query.dart';
+import 'package:el_saver/src/core/services/app_readiness.dart';
 import 'package:el_saver/src/core/services/interstitial_ad_service.dart';
 import 'package:el_saver/src/core/services/premium_service.dart';
 import 'package:el_saver/src/core/widgets/premium_dialog.dart';
@@ -63,7 +64,7 @@ class _DownloaderScreenBodyState extends State<DownloaderScreenBody> {
   }
 
   void _showPremiumPitch() {
-    if (!mounted) return;
+    if (!mounted || !AppReadiness.canPresentInterruptiveUi) return;
     if (sl<PremiumService>().isPremium) return;
     unawaited(() async {
       // Throttle: at most once per 12h across sessions.
@@ -72,8 +73,9 @@ class _DownloaderScreenBodyState extends State<DownloaderScreenBody> {
       final throttle = const Duration(hours: 12).inMilliseconds;
       final last = prefs.getInt('premium_pitch_last') ?? 0;
       if (now - last < throttle) return;
+      if (!mounted || !AppReadiness.canPresentInterruptiveUi) return;
       await prefs.setInt('premium_pitch_last', now);
-      if (!mounted) return;
+      if (!mounted || !AppReadiness.canPresentInterruptiveUi) return;
       await showModalBottomSheet(
         context: context,
         isDismissible: true,

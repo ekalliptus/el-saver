@@ -25,6 +25,11 @@ class PushNotificationService {
 
   bool _initialized = false;
 
+  @visibleForTesting
+  static bool shouldRequestMessagingPermissionForPlatform(
+          TargetPlatform platform) =>
+      platform != TargetPlatform.android;
+
   Future<void> initialize() async {
     if (_initialized) return;
     try {
@@ -35,8 +40,13 @@ class PushNotificationService {
       // shell (readiness gate) before asking.
       await AppReadiness.waitUntilReady();
 
-      // Android 13+ runtime permission (also granted via app settings flow).
-      await messaging.requestPermission(alert: true, badge: true, sound: true);
+      // PermissionService owns Android 13+ POST_NOTIFICATIONS requests so
+      // skipping or denying in setup is never re-prompted here.
+      if (!kIsWeb &&
+          shouldRequestMessagingPermissionForPlatform(defaultTargetPlatform)) {
+        await messaging.requestPermission(
+            alert: true, badge: true, sound: true);
+      }
 
       FirebaseMessaging.onBackgroundMessage(
           firebaseMessagingBackgroundHandler);

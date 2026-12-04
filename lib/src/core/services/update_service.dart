@@ -36,7 +36,8 @@ bool isNewerVersionName(String remote, String local) {
 /// Supports both legacy gradle names (`app-arm64-v8a-release.apk`)
 /// and modern release asset names (`el-saver-vX.Y.Z-arm64.apk`).
 List<String> candidateApkFileNames(List<String> supportedAbis, [String? versionName]) {
-  final cleanVersion = versionName?.replaceAll(RegExp(r'[^0-9.]'), '') ?? '';
+  final cleanVersion =
+      versionName?.split('+').first.replaceAll(RegExp(r'[^0-9.]'), '') ?? '';
   final hasVer = cleanVersion.isNotEmpty;
   
   if (supportedAbis.contains('arm64-v8a')) {
@@ -209,6 +210,63 @@ class UpdateService {
     }
   }
 
+  /// Resolve the download URL for [supportedAbis] against [base] / [legacy].
+  /// Returns an empty string when [base] explicitly returns 404 for every ABI
+  /// candidate so an un-shipped architecture does not surface a dead update
+  /// prompt; falls back to the first candidate on transient/offline probes.
+  @visibleForTesting
+  static Future<String> resolveApkDownloadUrl({
+    required String base,
+    required String legacy,
+    required List<String> supportedAbis,
+    String? versionName,
+    Future<int?> Function(String url)? headStatusProbe,
+  }) async {
+    if (base.isEmpty) return legacy;
+    final trimmed =
+        base.endsWith('/') ? base.substring(0, base.length - 1) : base;
+    final candidates = candidateApkFileNames(supportedAbis, versionName);
+
+    Future<int?> defaultProbe(String url) async {
+      final dio = Dio(BaseOptions(
+        followRedirects: true,
+        maxRedirects: 5,
+        connectTimeout: const Duration(seconds: 5),
+        receiveTimeout: const Duration(seconds: 5),
+      ));
+      try {
+        final res = await dio.head(
+          url,
+          options: Options(headers: {'User-Agent': 'ELSaver/1.0'}),
+        );
+        return res.statusCode;
+      } on DioException catch (e) {
+        return e.response?.statusCode;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    final probe = headStatusProbe ?? defaultProbe;
+    var allExplicitlyNotFound = true;
+
+    for (final filename in candidates) {
+      final candidateUrl = '$trimmed/$filename';
+      final status = await probe(candidateUrl);
+      if (status == 200) {
+        return candidateUrl;
+      }
+      if (status != 404) {
+        allExplicitlyNotFound = false;
+      }
+    }
+
+    if (allExplicitlyNotFound) {
+      return '';
+    }
+    return '$trimmed/${candidates.first}';
+  }
+
   /// Build the download URL for this device's ABI. Prefers [base] +
   /// candidate filenames; falls back to [legacy] single URL when base is empty.
   Future<String> _resolveDownloadUrl(
@@ -222,36 +280,12 @@ class UpdateService {
     } catch (e) {
       developer.log('ABI detection failed: $e', name: 'UpdateService');
     }
-    final trimmed =
-        base.endsWith('/') ? base.substring(0, base.length - 1) : base;
-    final candidates = candidateApkFileNames(abis, versionName);
-    final dio = Dio(BaseOptions(
-      followRedirects: true,
-      maxRedirects: 5,
-      connectTimeout: const Duration(seconds: 5),
-      receiveTimeout: const Duration(seconds: 5),
-    ));
-
-    // Probe candidate URLs (new asset naming vs old gradle naming)
-    for (final filename in candidates) {
-      final candidateUrl = '$trimmed/$filename';
-      try {
-        final res = await dio.head(
-          candidateUrl,
-          options: Options(headers: {
-            "User-Agent": "ELSaver/1.0",
-          }),
-        );
-        if (res.statusCode == 200) {
-          return candidateUrl;
-        }
-      } catch (_) {
-        // Try next candidate
-      }
-    }
-
-    // Default to the first candidate if head checks fail or offline
-    return '$trimmed/${candidates.first}';
+    return resolveApkDownloadUrl(
+      base: base,
+      legacy: legacy,
+      supportedAbis: abis,
+      versionName: versionName,
+    );
   }
 
   Future<String?> downloadUpdate(String url,

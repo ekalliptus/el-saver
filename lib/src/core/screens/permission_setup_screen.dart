@@ -2,24 +2,40 @@
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:el_saver/src/core/services/app_readiness.dart';
 import 'package:el_saver/src/core/services/permission_service.dart';
 import '../../config/routes_manager.dart';
 import 'dart:developer' as developer;
 import '../common_widgets/fancy_loader.dart';
 
 class PermissionSetupScreen extends StatefulWidget {
-  const PermissionSetupScreen({super.key});
+  final PermissionService? permissionService;
+  const PermissionSetupScreen({super.key, this.permissionService});
 
   @override
   State<PermissionSetupScreen> createState() => _PermissionSetupScreenState();
 }
 
 class _PermissionSetupScreenState extends State<PermissionSetupScreen> {
-  final PermissionService _permissionService = PermissionService();
+  late final PermissionService _permissionService =
+      widget.permissionService ?? PermissionService();
   bool _isLoading = false;
 
   @override
+  void initState() {
+    super.initState();
+    AppReadiness.beginPermissionSession();
+  }
+
+  @override
+  void dispose() {
+    AppReadiness.endPermissionSession();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final canGoBack = Navigator.of(context).canPop();
     return Scaffold(
       backgroundColor: const Color(0xFF121212), // Dark background
       body: Container(
@@ -156,7 +172,11 @@ class _PermissionSetupScreenState extends State<PermissionSetupScreen> {
                           children: [
                             Expanded(
                               child: OutlinedButton(
-                                onPressed: _isLoading ? null : _exitApp,
+                                onPressed: _isLoading
+                                    ? null
+                                    : (canGoBack
+                                        ? () => Navigator.of(context).pop()
+                                        : _exitApp),
                                 style: OutlinedButton.styleFrom(
                                   padding:
                                       const EdgeInsets.symmetric(vertical: 16),
@@ -168,9 +188,9 @@ class _PermissionSetupScreenState extends State<PermissionSetupScreen> {
                                     borderRadius: BorderRadius.circular(12),
                                   ),
                                 ),
-                                child: const Text(
-                                  'Exit App',
-                                  style: TextStyle(
+                                child: Text(
+                                  canGoBack ? 'Back' : 'Exit App',
+                                  style: const TextStyle(
                                     fontSize: 15,
                                     fontWeight: FontWeight.w600,
                                     color: Color(0xFFB0B0B0),

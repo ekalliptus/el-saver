@@ -27,7 +27,9 @@ class VideoRepo implements VideoBaseRepo {
     } on Failure catch (failure) {
       return Left(failure);
     } catch (error) {
-      return Left(ServerFailure());
+      final text = error.toString();
+      return Left(ServerFailure(
+          message: text.startsWith('Exception: ') ? text.substring(11) : text));
     }
   }
 
@@ -41,7 +43,9 @@ class VideoRepo implements VideoBaseRepo {
     } on Failure catch (failure) {
       return Left(failure);
     } catch (error) {
-      return Left(ServerFailure());
+      final text = error.toString();
+      return Left(ServerFailure(
+          message: text.startsWith('Exception: ') ? text.substring(11) : text));
     }
   }
 
@@ -52,6 +56,8 @@ class VideoRepo implements VideoBaseRepo {
       return Right(await remoteDataSource.resolveMedia(sourceUrl, option));
     } on DioException catch (error) {
       return Left(ErrorHandler.handle(error).failure);
+    } on Failure catch (failure) {
+      return Left(failure);
     } catch (error) {
       // Data source failures are already localized user-facing strings
       // ("Exception: <pesan>"); keep them instead of a generic fallback.
@@ -81,7 +87,9 @@ class VideoRepo implements VideoBaseRepo {
     } on Failure catch (failure) {
       return Left(failure);
     } catch (error) {
-      return Left(ServerFailure());
+      final text = error.toString();
+      return Left(ServerFailure(
+          message: text.startsWith('Exception: ') ? text.substring(11) : text));
     }
   }
 }

@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../config/routes_manager.dart';
-import 'package:el_saver/src/core/screens/permission_setup_screen.dart';
 import 'package:el_saver/src/core/services/permission_service.dart';
 import 'package:el_saver/src/core/utils/app_colors.dart';
 
@@ -61,9 +60,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     if (granted) {
       Navigator.of(context).pushReplacementNamed(Routes.downloader);
     } else {
-      Navigator.of(context).pushReplacement(
-        MaterialPageRoute(builder: (_) => const PermissionSetupScreen()),
-      );
+      Navigator.of(context).pushReplacementNamed(Routes.permissionSetup);
     }
   }
 

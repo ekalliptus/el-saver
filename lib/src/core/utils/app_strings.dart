@@ -870,6 +870,24 @@ class AppStrings {
     }
   }
 
+  static String rateLimitedMessage(String platformName) {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Permintaan ke $platformName sedang dibatasi (429). Tunggu beberapa menit sebelum mencoba lagi.";
+      case SupportedLanguage.english:
+        return "Requests to $platformName are currently rate-limited (429). Please wait a few minutes before trying again.";
+    }
+  }
+
+  static String get trialUnavailableOrExpired {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Trial gratis 3 hari sudah pernah digunakan atau belum tersedia di perangkat ini.";
+      case SupportedLanguage.english:
+        return "The 3-day free trial has already been used or is unavailable on this device.";
+    }
+  }
+
   // --- Accounts & cookies ----------------------------------------------------
 
   static String get accountsAndCookies {
@@ -1683,9 +1701,9 @@ class AppStrings {
   static String get pitchBody {
     switch (_currentLanguage) {
       case SupportedLanguage.indonesian:
-        return "Premium mulai Rp1.700/hari — semua iklan hilang, download tanpa gangguan. Bisa dicoba gratis dulu kok.";
+        return "Premium mulai Rp55/hari (sekitar Rp1.667/bulan), semua iklan hilang dan download tanpa gangguan. Tersedia trial gratis 3 hari.";
       case SupportedLanguage.english:
-        return "Premium from Rp1,700/day — every ad disappears, downloads without interruption. Free trial available.";
+        return "Premium from Rp55/day (about Rp1,667/month), no ads and uninterrupted downloads. 3-day free trial available.";
     }
   }
 

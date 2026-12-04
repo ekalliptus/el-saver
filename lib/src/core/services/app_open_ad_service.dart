@@ -27,7 +27,30 @@ class AppOpenAdService with WidgetsBindingObserver {
   static const _minGap = Duration(minutes: 1);
   DateTime? _lastShownAt;
 
+  @visibleForTesting
+  bool Function()? testEnabledOverride;
+
+  @visibleForTesting
+  Future<void> Function()? testShowOverride;
+
+  @visibleForTesting
+  DateTime Function() clock = DateTime.now;
+
+  @visibleForTesting
+  void resetForTest() {
+    _loaded?.dispose();
+    _loaded = null;
+    _loading = false;
+    _showing = false;
+    _loadedAt = null;
+    _lastShownAt = null;
+    testEnabledOverride = null;
+    testShowOverride = null;
+    clock = DateTime.now;
+  }
+
   bool get _enabled {
+    if (testEnabledOverride != null) return testEnabledOverride!();
     try {
       if (sl<PremiumService>().isPremium) return false;
       final unit = _resolveAdUnitId();
@@ -53,6 +76,7 @@ class AppOpenAdService with WidgetsBindingObserver {
   }
 
   Future<void> _preload() async {
+    if (testShowOverride != null) return;
     if (_loading || (_loaded != null && !_isExpired)) return;
     if (!_enabled) return;
     final unitId = _resolveAdUnitId();
@@ -65,7 +89,7 @@ class AppOpenAdService with WidgetsBindingObserver {
         adLoadCallback: AppOpenAdLoadCallback(
           onAdLoaded: (ad) {
             _loaded = ad;
-            _loadedAt = DateTime.now();
+            _loadedAt = clock();
           },
           onAdFailedToLoad: (_) => _loaded = null,
         ),
@@ -78,13 +102,13 @@ class AppOpenAdService with WidgetsBindingObserver {
   }
 
   bool get _isExpired =>
-      _loadedAt == null || DateTime.now().difference(_loadedAt!) > _maxAge;
+      _loadedAt == null || clock().difference(_loadedAt!) > _maxAge;
 
   /// Cold start: call from the splash when navigation to the home screen
   /// has settled (~600ms) so the ad never blocks first paint.
   Future<void> maybeShowOnLaunch() async {
-    if (!_enabled) return;
-    if (_loaded == null) {
+    if (!_enabled || !AppReadiness.canPresentInterruptiveUi) return;
+    if (testShowOverride == null && _loaded == null) {
       await _preload();
     }
     await Future<void>.delayed(const Duration(milliseconds: 600));
@@ -103,12 +127,16 @@ class AppOpenAdService with WidgetsBindingObserver {
 
   Future<void> _maybeShowOnResume() async {
     if (_showing || !_enabled) return;
-    final now = DateTime.now();
+    if (!AppReadiness.canPresentInterruptiveUi ||
+        AppReadiness.isRecentlyExitedPermissionSession) {
+      return;
+    }
+    final now = clock();
     if (_lastShownAt != null &&
         now.difference(_lastShownAt!) < _minGap) {
       return;
     }
-    if (_loaded == null) {
+    if (testShowOverride == null && _loaded == null) {
       await _preload();
       if (_loaded == null) return;
     }
@@ -116,15 +144,25 @@ class AppOpenAdService with WidgetsBindingObserver {
   }
 
   Future<void> _show() async {
-    // Never cover the splash / onboarding / permission-setup flow — e.g. the
-    // resume event fired when the user returns from the system settings page
-    // mid-setup.
-    if (!AppReadiness.isReady) return;
+    // Never cover splash, onboarding, or an active permission setup/Settings
+    // session (including re-entry from Home).
+    if (!AppReadiness.canPresentInterruptiveUi) return;
+    if (testShowOverride != null) {
+      if (_showing) return;
+      _showing = true;
+      _lastShownAt = clock();
+      try {
+        await testShowOverride!();
+      } finally {
+        _showing = false;
+      }
+      return;
+    }
     final ad = _loaded;
     if (ad == null || _showing) return;
     _showing = true;
     _loaded = null;
-    _lastShownAt = DateTime.now();
+    _lastShownAt = clock();
     var finished = false;
     void finish() {
       if (finished) return;

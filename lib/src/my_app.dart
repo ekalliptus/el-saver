@@ -30,6 +30,8 @@ class _MyAppState extends State<MyApp> {
   late final UpdateService _updateService;
   StreamSubscription<UpdateInfo>? _updateSub;
   bool _dialogShowing = false;
+  UpdateInfo? _pendingUpdateInfo;
+  bool _flushingPendingUpdate = false;
 
   @override
   void initState() {
@@ -51,15 +53,49 @@ class _MyAppState extends State<MyApp> {
     await AppReadiness.waitUntilReady();
     await Future<void>.delayed(const Duration(seconds: 5));
     if (!mounted) return;
+    await AppReadiness.waitUntilPermissionSessionIdle();
+    if (!mounted) return;
     await _maybeNudgePermissions();
+    await AppReadiness.waitUntilPermissionSessionIdle();
+    if (!mounted) return;
     await sl<PremiumService>().verify();
     await _updateService.initialize();
     _updateService.startPeriodicCheck();
-    _updateSub = _updateService.updateStream.listen((info) {
-      if (mounted && !_dialogShowing) _showUpdateDialog(info);
-    });
+    _updateSub = _updateService.updateStream.listen(_handleUpdateInfo);
     // E: periodic premium promo — every 3 days, never overlaps dialogs.
+    await AppReadiness.waitUntilPermissionSessionIdle();
+    if (!mounted) return;
     await _maybeShowPremiumPromo();
+  }
+
+  void _handleUpdateInfo(UpdateInfo info) {
+    if (!mounted) return;
+    if (_dialogShowing || !AppReadiness.canPresentInterruptiveUi) {
+      _pendingUpdateInfo = info;
+      if (!_flushingPendingUpdate) {
+        _flushingPendingUpdate = true;
+        unawaited(_flushPendingUpdateAfterPermissionSession());
+      }
+      return;
+    }
+    _showUpdateDialog(info);
+  }
+
+  Future<void> _flushPendingUpdateAfterPermissionSession() async {
+    try {
+      await AppReadiness.waitUntilPermissionSessionIdle();
+      if (!mounted) return;
+      final pending = _pendingUpdateInfo;
+      if (pending == null ||
+          _dialogShowing ||
+          !AppReadiness.canPresentInterruptiveUi) {
+        return;
+      }
+      _pendingUpdateInfo = null;
+      _showUpdateDialog(pending);
+    } finally {
+      _flushingPendingUpdate = false;
+    }
   }
 
   /// E: promotion sheet for non-premium users, at most once per 3 days.
@@ -67,6 +103,7 @@ class _MyAppState extends State<MyApp> {
   /// premium verify or the update dialog.
   Future<void> _maybeShowPremiumPromo() async {
     try {
+      if (!AppReadiness.canPresentInterruptiveUi || _dialogShowing) return;
       if (sl<PremiumService>().isPremium) return;
       final prefs = await SharedPreferences.getInstance();
       final now = DateTime.now().millisecondsSinceEpoch;
@@ -74,7 +111,12 @@ class _MyAppState extends State<MyApp> {
       final last = prefs.getInt('premium_promo_last') ?? 0;
       if (now - last < interval) return;
       final ctx = navigatorKey.currentContext;
-      if (ctx == null || !ctx.mounted || _dialogShowing) return;
+      if (ctx == null ||
+          !ctx.mounted ||
+          _dialogShowing ||
+          !AppReadiness.canPresentInterruptiveUi) {
+        return;
+      }
       await prefs.setInt('premium_promo_last', now);
       _dialogShowing = true;
       try {
@@ -115,17 +157,19 @@ class _MyAppState extends State<MyApp> {
                       Navigator.pop(sheetContext);
                       final activated =
                           await sl<PremiumService>().startTrial();
-                      if (activated) {
-                        final toastCtx = navigatorKey.currentContext;
-                        if (toastCtx != null && toastCtx.mounted) {
-                          ScaffoldMessenger.of(toastCtx).showSnackBar(
-                            const SnackBar(
-                              content:
-                                  Text('Trial 3 hari aktif — iklan hilang!'),
-                              backgroundColor: AppColors.green,
+                      final toastCtx = navigatorKey.currentContext;
+                      if (toastCtx != null && toastCtx.mounted) {
+                        ScaffoldMessenger.of(toastCtx).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              activated
+                                  ? 'Trial 3 hari aktif, iklan hilang!'
+                                  : AppStrings.trialUnavailableOrExpired,
                             ),
-                          );
-                        }
+                            backgroundColor:
+                                activated ? AppColors.green : Colors.orange,
+                          ),
+                        );
                       }
                     },
                     icon: const Icon(Icons.flash_on, size: 18),
@@ -158,14 +202,19 @@ class _MyAppState extends State<MyApp> {
   Future<void> _maybeNudgePermissions() async {
     final permissionService = PermissionService();
     try {
-      if (_dialogShowing) return;
+      if (_dialogShowing || !AppReadiness.canPresentInterruptiveUi) return;
       if (!await permissionService.hasMissingCriticalPermissions()) return;
       final prefs = await SharedPreferences.getInstance();
       final lastNudge = prefs.getInt('perm_nudge_last') ?? 0;
       final hoursSince = DateTime.now().millisecondsSinceEpoch - lastNudge;
       if (hoursSince < const Duration(hours: 72).inMilliseconds) return;
       final ctx = navigatorKey.currentContext;
-      if (ctx == null || !ctx.mounted) return;
+      if (ctx == null ||
+          !ctx.mounted ||
+          _dialogShowing ||
+          !AppReadiness.canPresentInterruptiveUi) {
+        return;
+      }
 
       _dialogShowing = true;
       final activate = await showDialog<bool>(
@@ -194,7 +243,9 @@ class _MyAppState extends State<MyApp> {
       await prefs.setInt(
           'perm_nudge_last', DateTime.now().millisecondsSinceEpoch);
       if (activate == true && ctx.mounted) {
-        await Navigator.of(ctx).pushNamed(Routes.permissionSetup);
+        await AppReadiness.runPermissionSession(
+          () => Navigator.of(ctx).pushNamed(Routes.permissionSetup),
+        );
       }
     } catch (_) {
       // Nudge is best-effort; never block startup.
@@ -205,7 +256,11 @@ class _MyAppState extends State<MyApp> {
 
   void _showUpdateDialog(UpdateInfo info) {
     final ctx = navigatorKey.currentContext;
-    if (ctx == null || _dialogShowing) return;
+    if (ctx == null ||
+        _dialogShowing ||
+        !AppReadiness.canPresentInterruptiveUi) {
+      return;
+    }
 
     _dialogShowing = true;
     showDialog(
