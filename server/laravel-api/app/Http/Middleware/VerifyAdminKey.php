@@ -3,21 +3,31 @@
 namespace App\Http\Middleware;
 
 use App\Exceptions\ApiException;
+use App\Services\AdminAuthService;
 use Closure;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
 
 class VerifyAdminKey
 {
+    public function __construct(private readonly AdminAuthService $auth) {}
+
     public function handle(Request $request, Closure $next): Response
     {
-        $expected = (string) config('elsaver.admin_key', '');
-        if ($expected === '' || $expected === 'change-admin-key') {
-            throw new ApiException(500, 'ADMIN_KEY must be set to a strong secret in the environment');
+        $token = $request->header('X-Admin-Token');
+        if (is_string($token) && $token !== '') {
+            $session = $this->auth->findActiveSession($token);
+            if ($session === null) {
+                throw new ApiException(401, 'Sesi admin tidak valid atau sudah berakhir');
+            }
+
+            $request->attributes->set('admin_session', $session);
+
+            return $next($request);
         }
 
         $provided = $request->input('admin_key');
-        if (! is_string($provided) || $provided === '' || ! hash_equals($expected, $provided)) {
+        if (! is_string($provided) || ! $this->auth->verifyAdminKey($provided)) {
             throw new ApiException(403, 'Admin key salah');
         }
 

@@ -6,6 +6,7 @@ use App\Exceptions\ApiException;
 use App\Models\AdminLog;
 use App\Models\License;
 use App\Models\Order;
+use App\Services\AdminAuthService;
 use App\Services\LicenseService;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
@@ -14,7 +15,80 @@ use Illuminate\Support\Facades\DB;
 
 class AdminController extends Controller
 {
-    public function __construct(private readonly LicenseService $licenses) {}
+    public function __construct(
+        private readonly LicenseService $licenses,
+        private readonly AdminAuthService $auth,
+    ) {}
+
+    public function login(Request $request): JsonResponse
+    {
+        $provided = $request->input('admin_key');
+        if (! is_string($provided) || ! $this->auth->verifyAdminKey($provided)) {
+            throw new ApiException(403, 'Admin key salah');
+        }
+
+        $issued = $this->auth->issueSession($request->ip(), $request->userAgent());
+        $status = $this->auth->status();
+
+        return response()->json([
+            'status' => 'ok',
+            'token' => $issued['token'],
+            'expires_at' => $issued['expires_at'],
+            ...$status,
+        ]);
+    }
+
+    public function sessionStatus(): JsonResponse
+    {
+        return response()->json([
+            'status' => 'ok',
+            ...$this->auth->status(),
+        ]);
+    }
+
+    public function logout(Request $request): JsonResponse
+    {
+        $token = $request->header('X-Admin-Token');
+        $revoked = is_string($token) && $token !== ''
+            ? $this->auth->revokeSessionByToken($token)
+            : false;
+
+        return response()->json([
+            'status' => 'ok',
+            'revoked' => $revoked,
+        ]);
+    }
+
+    public function changeKey(Request $request): JsonResponse
+    {
+        $current = $request->input('current_admin_key');
+        if (! is_string($current) || ! $this->auth->verifyAdminKey($current)) {
+            throw new ApiException(403, 'Admin key saat ini salah');
+        }
+
+        $newKeyRaw = $request->input('new_admin_key');
+        if (! is_string($newKeyRaw)) {
+            throw new ApiException(400, 'Admin key baru wajib diisi');
+        }
+
+        $trimmedNew = trim($newKeyRaw);
+        if (hash_equals($current, $trimmedNew)) {
+            throw new ApiException(400, 'Admin key baru harus berbeda dari admin key saat ini');
+        }
+
+        $result = $this->auth->setAdminKey(
+            newKey: $trimmedNew,
+            mustRotate: false,
+            reissueSession: true,
+            ip: $request->ip(),
+            userAgent: $request->userAgent(),
+        );
+
+        return response()->json([
+            'status' => 'ok',
+            ...$result,
+        ]);
+    }
 
     public function confirm(Request $request): JsonResponse
     {

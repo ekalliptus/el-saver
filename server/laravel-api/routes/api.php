@@ -40,7 +40,16 @@ Route::middleware('elsaver.api_key')->group(function () {
 });
 
 // Admin console routes
+Route::post('/premium/admin/login', [AdminController::class, 'login'])
+    ->middleware('elsaver.throttle:premium-admin-auth,10,300');
+
 Route::middleware('elsaver.admin_key')->prefix('/premium/admin')->group(function () {
+    Route::post('/session', [AdminController::class, 'sessionStatus'])
+        ->middleware('elsaver.throttle:premium-admin-read,120,60');
+    Route::post('/logout', [AdminController::class, 'logout'])
+        ->middleware('elsaver.throttle:premium-admin,30,60');
+    Route::post('/key/change', [AdminController::class, 'changeKey'])
+        ->middleware('elsaver.throttle:premium-admin-auth,10,300');
     Route::post('/confirm', [AdminController::class, 'confirm'])
         ->middleware('elsaver.throttle:premium-admin,30,60');
     Route::post('/orders', [AdminController::class, 'orders'])
