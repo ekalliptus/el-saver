@@ -95,6 +95,7 @@ class OrderService
                 ->where('device_id', $deviceId)
                 ->where('status', 'pending')
                 ->lockForUpdate()
+                ->get(['order_id'])
                 ->count();
 
             $cap = (int) config('elsaver.max_pending_orders_per_device', 3);
