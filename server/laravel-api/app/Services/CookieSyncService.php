@@ -63,13 +63,29 @@ class CookieSyncService
     public function atomicWrite(string $path, string $contents, int $mode = 0600): void
     {
         $dir = dirname($path);
-        if (! is_dir($dir)) {
-            mkdir($dir, 0700, true);
+        if (! is_dir($dir) && ! @mkdir($dir, 0700, true) && ! is_dir($dir)) {
+            throw new \RuntimeException("Failed to create cookie directory: {$dir}");
         }
+
+        // Preserve existing file inode for single-file Docker bind mounts in read-only parent dirs.
+        if (! is_writable($dir) && is_file($path) && is_writable($path)) {
+            if (@file_put_contents($path, $contents, LOCK_EX) === false) {
+                throw new \RuntimeException("Failed to write cookie file: {$path}");
+            }
+            @chmod($path, $mode);
+
+            return;
+        }
+
         $tmp = sprintf('%s.%d.%s.tmp', $path, getmypid(), bin2hex(random_bytes(4)));
-        file_put_contents($tmp, $contents);
+        if (@file_put_contents($tmp, $contents) === false) {
+            throw new \RuntimeException("Failed to write temp cookie file: {$tmp}");
+        }
         @chmod($tmp, $mode);
-        rename($tmp, $path);
+        if (! @rename($tmp, $path)) {
+            @unlink($tmp);
+            throw new \RuntimeException("Failed to rename cookie file: {$path}");
+        }
         @chmod($path, $mode);
     }
 
@@ -123,16 +139,22 @@ class CookieSyncService
         if (! in_array($platform, self::VALID_PLATFORMS, true)) {
             throw new ApiException(400, "Unknown platform: {$platform}");
         }
-        if (trim($cookies) === '') {
+        $normalized = trim((string) preg_replace('/^cookie:\s*/i', '', trim($cookies)));
+        if ($normalized === '') {
             throw new ApiException(400, 'Cookies cannot be empty');
         }
 
         try {
-            $pairs = $this->parseCookiePairs($cookies);
+            $pairs = $this->parseCookiePairs($normalized);
         } catch (InvalidArgumentException $e) {
             throw new ApiException(400, $e->getMessage());
         }
 
+        if ($pairs === []) {
+            throw new ApiException(400, 'Cookies cannot be empty');
+        }
+
+        $canonical = implode('; ', array_map(fn (array $pair) => "{$pair[0]}={$pair[1]}", $pairs));
         $names = array_map(fn (array $pair) => $pair[0], $pairs);
         $required = self::REQUIRED_COOKIE_KEYS[$platform] ?? [];
         $missing = array_values(array_diff($required, $names));
@@ -146,12 +168,12 @@ class CookieSyncService
 
         $now = CarbonImmutable::now('UTC');
 
-        $restarted = Cache::lock('elsaver:cookies-sync', 35)->block(10, function () use ($platform, $cookies, $names, $now) {
-            DB::transaction(function () use ($platform, $cookies, $names, $now) {
+        $restarted = Cache::lock('elsaver:cookies-sync', 35)->block(10, function () use ($platform, $canonical, $names, $now) {
+            DB::transaction(function () use ($platform, $canonical, $names, $now) {
                 PlatformCookie::query()->updateOrCreate(
                     ['platform' => $platform],
                     [
-                        'cookie_payload' => $cookies,
+                        'cookie_payload' => $canonical,
                         'cookie_keys' => array_values(array_unique($names)),
                         'synced_at' => $now,
                     ]
@@ -159,7 +181,7 @@ class CookieSyncService
             });
 
             $this->syncCookiesJson();
-            $this->writeNetscape($platform, $cookies);
+            $this->writeNetscape($platform, $canonical);
 
             return $this->cobalt->restart();
         });

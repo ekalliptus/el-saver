@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Services\CobaltRestarter;
+use App\Services\CookieSyncService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -223,5 +224,48 @@ class CookieSyncTest extends TestCase
         $decoded = json_decode((string) file_get_contents($cookiePath), true);
         $this->assertIsArray($decoded['youtube'] ?? null);
         $this->assertFileExists($netscape);
+    }
+
+    public function test_set_cookies_normalizes_header_prefix_and_missing_spaces(): void
+    {
+        $this->withHeaders($this->adminHeaders())
+            ->postJson('/cookies', [
+                'platform' => 'instagram',
+                'cookies' => 'Cookie: sessionid=s;ds_user_id=1;csrftoken=c',
+            ])
+            ->assertOk()
+            ->assertJsonPath('status', 'ok');
+
+        $decoded = json_decode((string) file_get_contents(config('elsaver.cookie_path')), true);
+        $this->assertSame(['sessionid=s; ds_user_id=1; csrftoken=c'], $decoded['instagram'] ?? null);
+
+        $netscape = (string) file_get_contents(config('elsaver.cookie_dir').DIRECTORY_SEPARATOR.'instagram.txt');
+        $this->assertStringContainsString("\tsessionid\ts\n", $netscape);
+        $this->assertStringContainsString("\tds_user_id\t1\n", $netscape);
+        $this->assertStringContainsString("\tcsrftoken\tc\n", $netscape);
+    }
+
+    public function test_atomic_write_updates_bind_mounted_file_in_read_only_parent_dir(): void
+    {
+        $roDir = $this->tempDir.DIRECTORY_SEPARATOR.'ro_mount';
+        mkdir($roDir, 0700, true);
+        $target = $roDir.DIRECTORY_SEPARATOR.'cookies.json';
+        file_put_contents($target, '{"old":true}'."\n");
+        chmod($target, 0644);
+        $inodeBefore = fileinode($target);
+
+        try {
+            chmod($roDir, 0555);
+            app(CookieSyncService::class)->atomicWrite($target, "{}\n", 0644);
+
+            $this->assertSame("{}\n", (string) file_get_contents($target));
+            if (DIRECTORY_SEPARATOR === '/' && (! function_exists('posix_geteuid') || posix_geteuid() !== 0)) {
+                $this->assertFalse(is_writable($roDir));
+                $this->assertSame($inodeBefore, fileinode($target));
+                $this->assertSame(0644, fileperms($target) & 0777);
+            }
+        } finally {
+            @chmod($roDir, 0700);
+        }
     }
 }
