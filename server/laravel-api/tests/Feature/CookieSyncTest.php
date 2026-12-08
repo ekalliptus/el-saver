@@ -55,9 +55,18 @@ class CookieSyncTest extends TestCase
         @rmdir($dir);
     }
 
+    private function adminHeaders(): array
+    {
+        $token = $this->postJson('/premium/admin/login', [
+            'admin_key' => 'test-admin-key',
+        ])->assertOk()->json('token');
+
+        return ['X-Admin-Token' => $token];
+    }
+
     public function test_bilibili_global_uses_bilibili_tv_domain_without_guessed_keys(): void
     {
-        $this->withHeaders(['X-Api-Key' => 'test-api-key'])
+        $this->withHeaders($this->adminHeaders())
             ->postJson('/cookies', [
                 'platform' => 'bilibili',
                 'cookies' => 'SESSDATA=value; bili_jct=csrf',
@@ -81,11 +90,12 @@ class CookieSyncTest extends TestCase
 
     public function test_meta_platforms_require_complete_auth_cookie_sets(): void
     {
+        $headers = $this->adminHeaders();
         foreach ([
             'instagram' => 'sessionid=s',
             'facebook' => 'c_user=1',
         ] as $platform => $cookies) {
-            $this->withHeaders(['X-Api-Key' => 'test-api-key'])
+            $this->withHeaders($headers)
                 ->postJson('/cookies', [
                     'platform' => $platform,
                     'cookies' => $cookies,
@@ -96,7 +106,8 @@ class CookieSyncTest extends TestCase
 
     public function test_complete_instagram_cookie_set_is_accepted_and_listed(): void
     {
-        $this->withHeaders(['X-Api-Key' => 'test-api-key'])
+        $headers = $this->adminHeaders();
+        $this->withHeaders($headers)
             ->postJson('/cookies', [
                 'platform' => 'instagram',
                 'cookies' => 'sessionid=s; ds_user_id=1; csrftoken=c',
@@ -110,7 +121,7 @@ class CookieSyncTest extends TestCase
 
         $this->assertFileExists(config('elsaver.cookie_path'));
 
-        $this->withHeaders(['X-Api-Key' => 'test-api-key'])
+        $this->withHeaders($headers)
             ->getJson('/cookies')
             ->assertOk()
             ->assertJsonPath('platforms.instagram.has_cookies', true)
@@ -120,7 +131,7 @@ class CookieSyncTest extends TestCase
 
     public function test_rejects_netscape_control_character_injection(): void
     {
-        $this->withHeaders(['X-Api-Key' => 'test-api-key'])
+        $this->withHeaders($this->adminHeaders())
             ->postJson('/cookies', [
                 'platform' => 'instagram',
                 'cookies' => "sessionid=s; ds_user_id=1; name=value\n.example\tTRUE\tvalue",
@@ -130,14 +141,15 @@ class CookieSyncTest extends TestCase
 
     public function test_delete_rejects_unknown_platform(): void
     {
-        $this->withHeaders(['X-Api-Key' => 'test-api-key'])
+        $this->withHeaders($this->adminHeaders())
             ->deleteJson('/cookies/../evil')
             ->assertStatus(400);
     }
 
     public function test_delete_removes_cookies_and_netscape_file(): void
     {
-        $this->withHeaders(['X-Api-Key' => 'test-api-key'])
+        $headers = $this->adminHeaders();
+        $this->withHeaders($headers)
             ->postJson('/cookies', [
                 'platform' => 'tiktok',
                 'cookies' => 'sessionid=tt1',
@@ -147,7 +159,7 @@ class CookieSyncTest extends TestCase
         $netscapePath = config('elsaver.cookie_dir').DIRECTORY_SEPARATOR.'tiktok.txt';
         $this->assertFileExists($netscapePath);
 
-        $this->withHeaders(['X-Api-Key' => 'test-api-key'])
+        $this->withHeaders($headers)
             ->deleteJson('/cookies/tiktok')
             ->assertOk()
             ->assertJson(['status' => 'ok', 'platform' => 'tiktok', 'deleted' => true]);
@@ -155,13 +167,15 @@ class CookieSyncTest extends TestCase
         $this->assertFileDoesNotExist($netscapePath);
     }
 
-    public function test_missing_or_wrong_api_key_returns_401(): void
+    public function test_missing_or_wrong_auth_or_client_api_key_only_is_rejected(): void
     {
-        $this->getJson('/cookies')->assertStatus(401)->assertJson(['detail' => 'Invalid API key']);
-        $this->withHeaders(['X-Api-Key' => 'wrong'])
+        $this->getJson('/cookies')->assertStatus(401);
+        $this->withHeaders(['X-Api-Key' => 'test-api-key'])
+            ->getJson('/cookies')
+            ->assertStatus(401);
+        $this->withHeaders(['X-Admin-Token' => 'bad-token'])
             ->postJson('/restart-cobalt')
-            ->assertStatus(401)
-            ->assertJson(['detail' => 'Invalid API key']);
+            ->assertStatus(401);
     }
 
     public function test_health_and_restart_cobalt_endpoints(): void
@@ -174,7 +188,7 @@ class CookieSyncTest extends TestCase
                 'database' => 'ok',
             ]);
 
-        $this->withHeaders(['X-Api-Key' => 'test-api-key'])
+        $this->withHeaders($this->adminHeaders())
             ->postJson('/restart-cobalt')
             ->assertOk()
             ->assertJson(['status' => 'ok', 'restarted' => false]);
@@ -182,7 +196,7 @@ class CookieSyncTest extends TestCase
 
     public function test_sync_cookies_command_regenerates_disk_files(): void
     {
-        $this->withHeaders(['X-Api-Key' => 'test-api-key'])
+        $this->withHeaders($this->adminHeaders())
             ->postJson('/cookies', [
                 'platform' => 'youtube',
                 'cookies' => 'SID=abc; HSID=xyz',

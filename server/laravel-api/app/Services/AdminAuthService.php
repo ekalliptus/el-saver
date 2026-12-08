@@ -67,10 +67,25 @@ class AdminAuthService
             return null;
         }
 
-        return AdminSession::query()
+        $now = CarbonImmutable::now('UTC');
+        $session = AdminSession::query()
             ->where('token_hash', hash('sha256', $plainToken))
-            ->where('expires_at', '>', CarbonImmutable::now('UTC'))
+            ->where('expires_at', '>', $now)
             ->first();
+
+        if ($session !== null && ($session->last_used_at === null || $session->last_used_at->lt($now->subMinutes(5)))) {
+            $session->last_used_at = $now;
+            $session->save();
+        }
+
+        return $session;
+    }
+
+    public function mustRotate(): bool
+    {
+        $cred = AdminCredential::query()->find(1);
+
+        return $cred !== null && (bool) $cred->must_rotate;
     }
 
     public function revokeSessionByToken(string $plainToken): bool

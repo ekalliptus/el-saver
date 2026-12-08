@@ -91,4 +91,31 @@ void main() {
     );
     expect(offlineFallback, '$base/el-saver-v1.14.23-arm64.apk');
   });
+
+  test('isTrustedUpdateUri enforces HTTPS and ekalliptus/el-saver path prefix', () {
+    expect(
+      UpdateService.isTrustedUpdateUri(Uri.parse(
+        'https://github.com/ekalliptus/el-saver/releases/download/v1.14.23/el-saver-v1.14.23-arm64.apk',
+      )),
+      isTrue,
+    );
+    expect(
+      UpdateService.isTrustedUpdateUri(Uri.parse(
+        'https://objects.githubusercontent.com/github-production-release-asset-123/foo.apk',
+      ), isRedirect: true),
+      isTrue,
+    );
+    expect(
+      UpdateService.isTrustedUpdateUri(Uri.parse(
+        'http://github.com/ekalliptus/el-saver/releases/download/v1.14.23/a.apk',
+      )),
+      isFalse,
+    );
+    expect(
+      UpdateService.isTrustedUpdateUri(Uri.parse(
+        'https://github.com/evil/other-repo/releases/download/v1.0.0/evil.apk',
+      )),
+      isFalse,
+    );
+  });
 }

@@ -57,10 +57,24 @@ class _DownloaderScreenBodyState extends State<DownloaderScreenBody> {
   @override
   void initState() {
     super.initState();
-    if (!sl<PremiumService>().isPremium) _loadBannerAd();
+    final premium = sl<PremiumService>();
+    if (!premium.isPremium) _loadBannerAd();
+    premium.addListener(_onPremiumChanged);
     // A: right after an interstitial closes = peak-annoyance moment. Show
     // the premium pitch sheet (throttled; skips premium & failed opens).
     InterstitialAdService.instance.onAdWatched = _showPremiumPitch;
+  }
+
+  void _onPremiumChanged() {
+    if (!mounted) return;
+    if (sl<PremiumService>().isPremium) {
+      _bannerRetryTimer?.cancel();
+      _bannerAd?.dispose();
+      _bannerAd = null;
+    } else if (_bannerAd == null) {
+      _loadBannerAd();
+    }
+    setState(() {});
   }
 
   void _showPremiumPitch() {
@@ -218,6 +232,7 @@ class _DownloaderScreenBodyState extends State<DownloaderScreenBody> {
 
   @override
   void dispose() {
+    sl<PremiumService>().removeListener(_onPremiumChanged);
     _bannerRetryTimer?.cancel();
     _bannerAd?.dispose();
     super.dispose();

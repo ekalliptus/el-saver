@@ -76,14 +76,28 @@ class UpdateService {
 
   Stream<UpdateInfo> get updateStream => _updateController.stream;
 
-  /// Only these hosts may serve update APKs, so a compromised Remote Config
-  /// cannot point devices at arbitrary binaries.
+  /// Only these hosts may serve update APKs or signed release redirects, so
+  /// a compromised config or redirect hop cannot serve arbitrary binaries.
   static const _allowedDownloadHosts = {
     'github.com',
     'raw.githubusercontent.com',
     'objects.githubusercontent.com',
+    'release-assets.githubusercontent.com',
     'api.ekalliptus.com',
+    'saver.ekalliptus.com',
   };
+
+  @visibleForTesting
+  static bool isTrustedUpdateUri(Uri? uri, {bool isRedirect = false}) {
+    if (uri == null || uri.scheme.toLowerCase() != 'https') return false;
+    final host = uri.host.toLowerCase();
+    if (!_allowedDownloadHosts.contains(host)) return false;
+    if (!isRedirect &&
+        (host == 'github.com' || host == 'raw.githubusercontent.com')) {
+      return uri.path.startsWith('/ekalliptus/el-saver/');
+    }
+    return true;
+  }
 
   Future<void> initialize() async {
     try {
@@ -291,9 +305,9 @@ class UpdateService {
   Future<String?> downloadUpdate(String url,
       {Function(double)? onProgress}) async {
     try {
-      final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
-      if (!_allowedDownloadHosts.contains(host)) {
-        developer.log('Update download blocked: untrusted host $host',
+      final initialUri = Uri.tryParse(url);
+      if (!isTrustedUpdateUri(initialUri)) {
+        developer.log('Update download blocked: untrusted URL $url',
             name: 'UpdateService');
         return null;
       }
@@ -305,26 +319,48 @@ class UpdateService {
       if (oldFile.existsSync()) await oldFile.delete();
 
       final dio = Dio(BaseOptions(
-        followRedirects: true,
-        maxRedirects: 5,
+        followRedirects: false,
+        validateStatus: (code) => code != null && code >= 200 && code < 400,
         connectTimeout: const Duration(seconds: 30),
         receiveTimeout: const Duration(minutes: 10),
       ));
 
-      // Stream manually: dio.download's onReceiveProgress reports the
-      // Content-Length of the FIRST hop, which for GitHub is a 302 with
-      // content-length: 0 -> total stays 0 and progress sticks/estimates.
-      // Reading the final streamed response gives the real length + live bytes.
-      final response = await dio.get<ResponseBody>(
-        url,
-        options: Options(
-          responseType: ResponseType.stream,
-          headers: {
-            "Accept": "application/vnd.android.package-archive,*/*",
-            "User-Agent": "ELSaver/1.0",
-          },
-        ),
-      );
+      Uri currentUri = initialUri!;
+      Response<ResponseBody>? response;
+      for (var hop = 0; hop < 5; hop++) {
+        final res = await dio.get<ResponseBody>(
+          currentUri.toString(),
+          options: Options(
+            responseType: ResponseType.stream,
+            headers: {
+              "Accept": "application/vnd.android.package-archive,*/*",
+              "User-Agent": "ELSaver/1.0",
+            },
+          ),
+        );
+        final code = res.statusCode ?? 0;
+        if (code >= 300 && code < 400) {
+          await res.data?.stream.drain<void>().catchError((_) {});
+          final location = res.headers.value('location');
+          final nextUri =
+              location != null ? currentUri.resolveUri(Uri.parse(location)) : null;
+          if (!isTrustedUpdateUri(nextUri, isRedirect: true)) {
+            developer.log('Update redirect blocked: $location',
+                name: 'UpdateService');
+            return null;
+          }
+          currentUri = nextUri!;
+          continue;
+        }
+        response = res;
+        break;
+      }
+
+      if (response == null || (response.statusCode ?? 500) >= 300) {
+        developer.log('Download invalid: too many redirects',
+            name: 'UpdateService');
+        return null;
+      }
 
       final total = int.tryParse(
               response.headers.value(Headers.contentLengthHeader) ?? '') ??
@@ -353,8 +389,14 @@ class UpdateService {
         return null;
       }
 
-      // Check APK magic bytes (PK zip header: 50 4B 03 04)
-      final bytes = file.readAsBytesSync().take(4).toList();
+      // Check APK magic bytes (PK zip header: 50 4B 03 04) using bounded seek/read
+      final readHandle = file.openSync(mode: FileMode.read);
+      final List<int> bytes;
+      try {
+        bytes = readHandle.readSync(4);
+      } finally {
+        readHandle.closeSync();
+      }
       if (bytes.length < 4 || bytes[0] != 0x50 || bytes[1] != 0x4B) {
         developer.log('Download invalid: not an APK file',
             name: 'UpdateService');

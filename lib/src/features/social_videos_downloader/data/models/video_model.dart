@@ -228,6 +228,8 @@ class VideoModel extends Video {
         videoLinks.add(VideoLinkModel(
           quality: _fmt("Image ${i + 1}"),
           link: url,
+          mediaKind: MediaKind.image,
+          extension: '.jpg',
         ));
       }
     }

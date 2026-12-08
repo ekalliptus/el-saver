@@ -119,12 +119,16 @@ class DioHelper {
             "Download failed with status code: ${response.statusCode}");
       }
 
-      // Use Content-Length or Estimated-Content-Length for progress
+      // Track exact Content-Length for truncation checks; fall back to
+      // Estimated-Content-Length only for download progress UI.
       final headers = response.headers;
       final contentLength = headers.value('content-length');
       final estimatedLength = headers.value('estimated-content-length');
-      if (contentLength != null) {
-        estimatedTotal = int.tryParse(contentLength) ?? -1;
+      final exactTotal = contentLength != null
+          ? (int.tryParse(contentLength) ?? -1)
+          : -1;
+      if (exactTotal > 0) {
+        estimatedTotal = exactTotal;
       } else if (estimatedLength != null) {
         estimatedTotal = int.tryParse(estimatedLength) ?? -1;
       }
@@ -166,12 +170,12 @@ class DioHelper {
         await file.delete();
         throw Exception("Download failed: File is empty");
       }
-      final prefix = file.readAsBytesSync().take(32).toList();
+      final prefix = _readPrefixBytes(file, 32);
       MediaFileUtils.validate(
         bytes: prefix,
         contentType: headers.value('content-type'),
         received: fileSize,
-        expected: estimatedTotal,
+        expected: exactTotal,
       );
       final destination = File(savePath);
       if (destination.existsSync()) await destination.delete();
@@ -267,7 +271,7 @@ class DioHelper {
         throw Exception("Image download failed: File is empty");
       }
 
-      final bytes = file.readAsBytesSync().take(32).toList();
+      final bytes = _readPrefixBytes(file, 32);
       final extension = MediaFileUtils.validate(
         bytes: bytes,
         contentType: response.headers.value('content-type'),
@@ -290,6 +294,15 @@ class DioHelper {
         if (file.existsSync()) await file.delete();
       } catch (_) {}
       rethrow;
+    }
+  }
+
+  static List<int> _readPrefixBytes(File file, int count) {
+    final handle = file.openSync(mode: FileMode.read);
+    try {
+      return handle.readSync(count);
+    } finally {
+      handle.closeSync();
     }
   }
 }

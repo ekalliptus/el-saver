@@ -23,7 +23,9 @@ pub fn verify_api_key(provided: Option<&str>, expected: &str) -> bool {
     bool::from(candidate.as_bytes().ct_eq(expected.as_bytes()))
 }
 
-/// Fixed-window per-IP rate limiter with stale bucket eviction.
+const MAX_RATE_LIMIT_BUCKETS: usize = 4096;
+
+/// Fixed-window per-IP rate limiter with stale bucket eviction and capacity bound.
 #[derive(Debug, Default)]
 pub struct RateLimiter {
     hits: Mutex<HashMap<String, (Duration, Vec<Instant>)>>,
@@ -41,6 +43,16 @@ impl RateLimiter {
                 ts.retain(|&t| now.saturating_duration_since(t) < *win);
                 !ts.is_empty()
             });
+        }
+
+        if !map.contains_key(&bucket_key) && map.len() >= MAX_RATE_LIMIT_BUCKETS {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, (_, ts))| ts.last().copied().unwrap_or(now))
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
         }
 
         let (stored_win, recent) = map
@@ -103,11 +115,20 @@ pub async fn sweep_expired_downloads(download_dir: &Path, max_age: Duration) -> 
     removed
 }
 
-/// Resolve client IP, trusting X-Forwarded-For only when traffic arrives from a local proxy
+/// Resolve client IP, trusting proxy headers only when traffic arrives from a local proxy
 /// (or in-process test requests where peer address is absent).
 pub fn extract_client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
-    let trust_xff = peer.map(|addr| addr.ip().is_loopback()).unwrap_or(true);
-    if trust_xff {
+    let trust_proxy = peer.map(|addr| addr.ip().is_loopback()).unwrap_or(true);
+    if trust_proxy {
+        for header_name in ["x-real-client-ip", "cf-connecting-ip"] {
+            if let Some(raw) = headers.get(header_name).and_then(|v| v.to_str().ok()) {
+                if let Ok(ip) = raw.trim().parse::<IpAddr>() {
+                    if !ip.is_loopback() {
+                        return ip.to_string();
+                    }
+                }
+            }
+        }
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
             for part in xff.rsplit(',') {
                 let candidate = part.trim();
@@ -168,6 +189,11 @@ fn is_global_ipv6(ip: Ipv6Addr) -> bool {
         return is_global_ipv4(v4);
     }
     let s = ip.segments();
+    let is_v4_translated = s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0;
+    if is_v4_translated {
+        let embedded = Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+        return is_global_ipv4(embedded);
+    }
     let non_global = (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0)
         || (s[0] == 0x0064 && s[1] == 0xff9b && ((s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) || s[2] == 0x0001))
         || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
@@ -176,6 +202,7 @@ fn is_global_ipv6(ip: Ipv6Addr) -> bool {
         || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0010)
         || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020)
         || (s[0] == 0x2001 && s[1] == 0x0db8)
+        || s[0] == 0x2002
         || (s[0] & 0xfe00) == 0xfc00
         || (s[0] & 0xffc0) == 0xfe80
         || (s[0] & 0xffc0) == 0xfec0

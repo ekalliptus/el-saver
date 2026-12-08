@@ -101,53 +101,55 @@ class AccountsScreen extends StatelessWidget {
               const SizedBox(height: 20),
               // Premium entry (D): the only always-visible surface outside
               // the downloader's crown icon — picks up users who never tap it.
-              Builder(builder: (context) {
-                final isPremium = sl.isRegistered<PremiumService>() &&
-                    sl<PremiumService>().isPremium;
-                return Card(
-                    margin: const EdgeInsets.only(bottom: 20),
-                    color: isPremium
-                        ? cardColor
-                        : AppColors.primaryColor.withValues(alpha: 0.08),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      side: BorderSide(color: borderColor),
-                    ),
-                    child: ListTile(
-                      onTap: () {
-                        if (sl.isRegistered<PremiumService>()) {
+              if (sl.isRegistered<PremiumService>())
+                ListenableBuilder(
+                  listenable: sl<PremiumService>(),
+                  builder: (context, _) {
+                    final service = sl<PremiumService>();
+                    final isPremium = service.isPremium;
+                    return Card(
+                      margin: const EdgeInsets.only(bottom: 20),
+                      color: isPremium
+                          ? cardColor
+                          : AppColors.primaryColor.withValues(alpha: 0.08),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        side: BorderSide(color: borderColor),
+                      ),
+                      child: ListTile(
+                        onTap: () {
                           showPremiumDialog(
                             context,
-                            premium: sl<PremiumService>(),
+                            premium: service,
                             isPremium: isPremium,
                           );
-                        }
-                      },
-                      leading: Icon(
-                        isPremium
-                            ? Icons.verified_rounded
-                            : Icons.workspace_premium,
-                        color: isPremium
-                            ? AppColors.green
-                            : AppColors.primaryColor,
-                        size: 28,
+                        },
+                        leading: Icon(
+                          isPremium
+                              ? Icons.verified_rounded
+                              : Icons.workspace_premium,
+                          color: isPremium
+                              ? AppColors.green
+                              : AppColors.primaryColor,
+                          size: 28,
+                        ),
+                        title: Text(
+                          isPremium
+                              ? AppStrings.premiumActive
+                              : AppStrings.buyPremiumNoAds,
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        subtitle: Text(
+                          isPremium
+                              ? 'Iklan dinonaktifkan di perangkat ini'
+                              : 'Mulai dari Rp55/hari',
+                          style: TextStyle(color: mutedColor, fontSize: 12),
+                        ),
+                        trailing: const Icon(Icons.chevron_right),
                       ),
-                      title: Text(
-                        isPremium
-                            ? AppStrings.premiumActive
-                            : AppStrings.buyPremiumNoAds,
-                        style: const TextStyle(fontWeight: FontWeight.w600),
-                      ),
-                      subtitle: Text(
-                        isPremium
-                            ? 'Iklan dinonaktifkan di perangkat ini'
-                            : 'Mulai dari Rp1.700/hari',
-                        style: TextStyle(color: mutedColor, fontSize: 12),
-                      ),
-                      trailing: const Icon(Icons.chevron_right),
-                    ),
-                  );
-              }),
+                    );
+                  },
+                ),
               ...PlatformLoginConfig.supported.map((config) {
                 final cookie = cookies
                     .where((c) => c.platform == config.platform)

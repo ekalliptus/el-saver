@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 import '../../data/services/cookie_extraction_service.dart';
@@ -58,18 +56,10 @@ class AccountBloc extends Bloc<AccountEvent, AccountState> {
 
     await cookieRepo.saveCookies(cookie);
 
-    // Emit success immediately, then push the cookies to the server without
-    // awaiting it: bloc events are sequential, so an in-handler await would
-    // keep the accounts list stale (and pop an orange false-alarm snackbar)
-    // for as long as the backend round-trip takes.
-    emit(LoginSuccess(platform: event.platform, synced: false));
+    // Keep social session cookies scoped to this device; never push user
+    // credentials to a shared server cookie pool or emit from an unawaited callback.
+    emit(LoginSuccess(platform: event.platform, synced: true));
     add(LoadAccounts());
-
-    unawaited(cookieRepo.syncToServer(cookie).then((synced) {
-      if (synced && !isClosed) {
-        emit(LoginSuccess(platform: event.platform, synced: true));
-      }
-    }));
   }
 
   Future<void> _onLogout(
@@ -77,8 +67,7 @@ class AccountBloc extends Bloc<AccountEvent, AccountState> {
     Emitter<AccountState> emit,
   ) async {
     await cookieRepo.deleteCookies(event.platform);
-    final serverDeleted = await cookieRepo.deleteFromServer(event.platform);
-    emit(LogoutSuccess(event.platform, serverSynced: serverDeleted));
+    emit(LogoutSuccess(event.platform, serverSynced: true));
     add(LoadAccounts());
   }
 }

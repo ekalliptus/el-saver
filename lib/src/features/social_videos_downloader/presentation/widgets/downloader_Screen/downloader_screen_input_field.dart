@@ -58,9 +58,13 @@ class DownloaderScreenInputField extends StatelessWidget {
                       flex: 9,
                       child: CustomElevatedBtn(
                         onPressed: () {
-                          Clipboard.getData(Clipboard.kTextPlain).then(
-                              (value) => videoLinkController.text =
-                                  value?.text! ?? "");
+                          Clipboard.getData(Clipboard.kTextPlain).then((value) {
+                            final raw = value?.text?.trim() ?? "";
+                            final match =
+                                RegExp(r'https?://\S+').firstMatch(raw);
+                            videoLinkController.text =
+                                match?.group(0) ?? raw;
+                          });
                         },
                         label: AppStrings.paste,
                       ),

@@ -172,7 +172,7 @@ class _HistoryCard extends StatelessWidget {
     final dd = local.day.toString().padLeft(2, '0');
     final hh = local.hour.toString().padLeft(2, '0');
     final min = local.minute.toString().padLeft(2, '0');
-    return '$dd/$mm/$local.year $hh:$min';
+    return '$dd/$mm/${local.year} $hh:$min';
   }
 
   @override

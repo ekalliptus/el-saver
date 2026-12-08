@@ -11,7 +11,7 @@ import '../utils/api_config.dart';
 /// Premium entitlement backed by license codes validated on the EL-Saver
 /// server. The license binds to the device's Android ID; the flag is cached
 /// locally (secure storage) and re-verified against the server on startup.
-class PremiumService {
+class PremiumService extends ChangeNotifier {
   PremiumService({
     @visibleForTesting Dio? dio,
     @visibleForTesting Future<String?> Function(String key)? readStorage,
@@ -27,6 +27,7 @@ class PremiumService {
 
   static const _storage = FlutterSecureStorage();
   static const _licenseStorageKey = 'premium_license';
+  static const _expiresAtStorageKey = 'premium_expires_at';
   static const _deviceIdKey = 'premium_device_id';
   static const _deviceIdChannel = MethodChannel('device_id');
 
@@ -36,15 +37,29 @@ class PremiumService {
   final Future<String?> Function()? _resolveDeviceIdOverride;
   final DateTime Function() _clock;
 
-  Future<String?> _readKey(String key) =>
-      _readStorageOverride != null
-          ? _readStorageOverride(key)
-          : _storage.read(key: key);
+  Future<String?> _readKey(String key) async {
+    final val = _readStorageOverride != null
+        ? await _readStorageOverride(key)
+        : await _storage.read(key: key);
+    if (val == null || val.isEmpty) return null;
+    return val;
+  }
 
   Future<void> _writeKey(String key, String value) =>
       _writeStorageOverride != null
           ? _writeStorageOverride(key, value)
           : _storage.write(key: key, value: value);
+
+  Future<void> _deleteKey(String key) => _writeStorageOverride != null
+      ? _writeStorageOverride(key, '')
+      : _storage.delete(key: key);
+
+  Dio _buildDio() =>
+      _dioOverride ??
+      Dio(BaseOptions(
+        connectTimeout: const Duration(seconds: 10),
+        receiveTimeout: const Duration(seconds: 10),
+      ));
 
   static const _redeemUrl = '${ApiConfig.cookieSyncUrl}/premium/redeem';
   static const _verifyUrl = '${ApiConfig.cookieSyncUrl}/premium/verify';
@@ -55,15 +70,49 @@ class PremiumService {
 
   bool _isPremium = false;
   String? _deviceId;
-  String? _legacyDeviceId;
   String? _licenseKey;
 
   bool get isPremium => _isPremium;
 
+  void _setPremium(bool value) {
+    if (_isPremium != value) {
+      _isPremium = value;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _saveEntitlement(String key, String? expiresAtRaw) async {
+    await _writeKey(_licenseStorageKey, key);
+    if (expiresAtRaw != null && expiresAtRaw.isNotEmpty) {
+      await _writeKey(_expiresAtStorageKey, expiresAtRaw);
+    } else {
+      await _deleteKey(_expiresAtStorageKey);
+    }
+    _licenseKey = key;
+    _setPremium(true);
+  }
+
+  Future<void> _clearEntitlement() async {
+    await _deleteKey(_licenseStorageKey);
+    await _deleteKey(_expiresAtStorageKey);
+    _licenseKey = null;
+    _setPremium(false);
+  }
+
   Future<void> initialize() async {
     try {
       _licenseKey = await _readKey(_licenseStorageKey);
-      _isPremium = _licenseKey != null;
+      final expiresRaw = await _readKey(_expiresAtStorageKey);
+      if (_licenseKey != null && expiresRaw != null) {
+        final parsedExpiry = DateTime.tryParse(expiresRaw);
+        if (parsedExpiry == null || !parsedExpiry.toUtc().isAfter(_clock())) {
+          await _clearEntitlement();
+        } else {
+          _isPremium = true;
+        }
+      } else {
+        _isPremium = _licenseKey != null;
+      }
       _deviceId = await _resolveDeviceId();
     } catch (e) {
       debugPrint('PremiumService init failed: $e');
@@ -95,10 +144,6 @@ class PremiumService {
     }
     if (current.isEmpty) return null;
     final normalized = current.toLowerCase();
-    final cached = await _storage.read(key: _deviceIdKey);
-    if (cached != null && cached != normalized) {
-      _legacyDeviceId = cached;
-    }
     await _storage.write(key: _deviceIdKey, value: normalized);
     return normalized;
   }
@@ -164,9 +209,7 @@ class PremiumService {
     final data = (response.data as Map).cast<String, dynamic>();
     if (data['status'] == 'paid' && data['license_key'] is String) {
       final key = data['license_key'] as String;
-      await _storage.write(key: _licenseStorageKey, value: key);
-      _licenseKey = key;
-      _isPremium = true;
+      await _saveEntitlement(key, data['expires_at']?.toString());
       return 'paid';
     }
     return data['status']?.toString() ?? 'pending';
@@ -226,28 +269,26 @@ class PremiumService {
   /// Redeems [licenseKey] for this device. Returns an error message on
   /// failure, or null on success.
   Future<String?> redeem(String licenseKey) async {
+    _deviceId ??= await _resolveDeviceId();
     if (_deviceId == null) {
       return 'Perangkat tidak teridentifikasi. Coba lagi.';
     }
     try {
-      final dio = Dio(BaseOptions(
-        connectTimeout: const Duration(seconds: 10),
-        receiveTimeout: const Duration(seconds: 10),
-      ));
+      final dio = _buildDio();
       final response = await dio.post(
         _redeemUrl,
         options: Options(headers: {'X-Api-Key': ApiConfig.backendApiKey}),
         data: {
-        'key': licenseKey.trim().toUpperCase(),
-        'device_id': _deviceId,
-        if (_legacyDeviceId != null) 'legacy_device_id': _legacyDeviceId,
-      },
+          'key': licenseKey.trim().toUpperCase(),
+          'device_id': _deviceId,
+        },
       );
       if (response.data is Map && response.data['premium'] == true) {
         final normalized = licenseKey.trim().toUpperCase();
-        await _storage.write(key: _licenseStorageKey, value: normalized);
-        _licenseKey = normalized;
-        _isPremium = true;
+        await _saveEntitlement(
+          normalized,
+          response.data['expires_at']?.toString(),
+        );
         return null;
       }
       return 'Server menolak kunci. Coba lagi.';
@@ -294,54 +335,57 @@ class PremiumService {
     _deviceId ??= await _resolveDeviceId();
     if (_deviceId == null) return false;
     try {
-      final dio = _dioOverride ??
-          Dio(BaseOptions(
-            connectTimeout: const Duration(seconds: 10),
-            receiveTimeout: const Duration(seconds: 10),
-          ));
+      final dio = _buildDio();
       final response = await dio.post(
         _trialUrl,
         options: Options(headers: {'X-Api-Key': ApiConfig.backendApiKey}),
         data: {
           'device_id': _deviceId,
-          if (_legacyDeviceId != null) 'legacy_device_id': _legacyDeviceId,
         },
       );
       if (isActiveTrialResponse(response.data, now: _clock())) {
-        final key = (response.data as Map)['trial_key'] as String;
-        await _writeKey(_licenseStorageKey, key);
-        _licenseKey = key;
-        _isPremium = true;
+        final data = response.data as Map;
+        final key = data['trial_key'] as String;
+        await _saveEntitlement(key, data['expires_at']?.toString());
         return true;
       }
     } catch (_) {}
     return false;
   }
 
-  /// Re-checks the entitlement against the server (revocation support).
+  /// Re-checks the entitlement against the server (handles background QRIS
+  /// activation as well as revocation/expiration).
   Future<void> verify() async {
-    if (!_isPremium || _deviceId == null) return;
+    _deviceId ??= await _resolveDeviceId();
+    if (_deviceId == null) return;
     try {
-      final dio = Dio(BaseOptions(
-        connectTimeout: const Duration(seconds: 10),
-        receiveTimeout: const Duration(seconds: 10),
-      ));
+      final dio = _buildDio();
       final response = await dio.post(
         _verifyUrl,
         options: Options(headers: {'X-Api-Key': ApiConfig.backendApiKey}),
-      data: {
-        'device_id': _deviceId,
-        if (_legacyDeviceId != null) 'legacy_device_id': _legacyDeviceId,
-      },
-    );
-    final premium = response.data is Map && response.data['premium'] == true;
-      if (!premium) {
-        await _storage.delete(key: _licenseStorageKey);
-        _licenseKey = null;
-        _isPremium = false;
+        data: {
+          'device_id': _deviceId,
+        },
+      );
+      final data = response.data is Map ? response.data as Map : const {};
+      final premium = data['premium'] == true;
+      if (premium) {
+        await _saveEntitlement(
+          _licenseKey ?? 'verified',
+          data['expires_at']?.toString(),
+        );
+      } else {
+        await _clearEntitlement();
       }
     } catch (_) {
-      // Offline: keep the cached entitlement.
+      // Offline: enforce stored expiration locally if present.
+      final expiresRaw = await _readKey(_expiresAtStorageKey);
+      if (expiresRaw != null) {
+        final parsedExpiry = DateTime.tryParse(expiresRaw);
+        if (parsedExpiry == null || !parsedExpiry.toUtc().isAfter(_clock())) {
+          await _clearEntitlement();
+        }
+      }
     }
   }
 }

@@ -10,6 +10,7 @@ pub mod ytdlp;
 use std::sync::Arc;
 
 use axum::extract::DefaultBodyLimit;
+use axum::http::{header, HeaderName, HeaderValue, Method};
 use axum::routing::{get, post};
 use axum::Router;
 use tower_http::cors::CorsLayer;
@@ -19,6 +20,15 @@ use crate::handlers::{get_download, get_info, health, serve_file, AppState};
 
 /// Build the Axum router matching the legacy FastAPI endpoints and middleware.
 pub fn build_router(state: Arc<AppState>) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(HeaderValue::from_static("https://saver.ekalliptus.com"))
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            HeaderName::from_static("x-api-key"),
+            header::RANGE,
+        ]);
+
     Router::new()
         .route("/health", get(health))
         .route("/info", post(get_info))
@@ -26,6 +36,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/files/{filename}", get(serve_file))
         .with_state(state)
         .layer(DefaultBodyLimit::max(64 * 1024))
-        .layer(CorsLayer::very_permissive())
+        .layer(cors)
         .layer(TraceLayer::new_for_http())
 }

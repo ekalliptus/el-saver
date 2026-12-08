@@ -205,7 +205,10 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
       "Content-Type": "application/json",
     };
 
-    headers["Authorization"] = "Api-Key ${ApiConfig.cobaltApiKey}";
+    final host = Uri.tryParse(instanceUrl)?.host.toLowerCase();
+    if (host == 'api.ekalliptus.com') {
+      headers["Authorization"] = "Api-Key ${ApiConfig.cobaltApiKey}";
+    }
 
     // Single request: Cobalt auto-selects the best stream up to videoQuality.
     // (Looping every lower quality per instance was the main fetch slowdown.)

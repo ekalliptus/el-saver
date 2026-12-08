@@ -15,21 +15,23 @@ class VerifyAdminKey
     public function handle(Request $request, Closure $next): Response
     {
         $token = $request->header('X-Admin-Token');
-        if (is_string($token) && $token !== '') {
-            $session = $this->auth->findActiveSession($token);
-            if ($session === null) {
-                throw new ApiException(401, 'Sesi admin tidak valid atau sudah berakhir');
-            }
-
-            $request->attributes->set('admin_session', $session);
-
-            return $next($request);
+        if (! is_string($token) || $token === '') {
+            throw new ApiException(401, 'Token sesi admin wajib dikirim');
         }
 
-        $provided = $request->input('admin_key');
-        if (! is_string($provided) || ! $this->auth->verifyAdminKey($provided)) {
-            throw new ApiException(403, 'Admin key salah');
+        $session = $this->auth->findActiveSession($token);
+        if ($session === null) {
+            throw new ApiException(401, 'Sesi admin tidak valid atau sudah berakhir');
         }
+
+        if (
+            $this->auth->mustRotate()
+            && ! $request->is('premium/admin/session', 'premium/admin/logout', 'premium/admin/key/change')
+        ) {
+            throw new ApiException(403, 'Admin key awal wajib diganti terlebih dahulu di menu Keamanan');
+        }
+
+        $request->attributes->set('admin_session', $session);
 
         return $next($request);
     }

@@ -322,6 +322,14 @@ class OrderAndWebhookTest extends TestCase
         $this->assertSame('paid', $recovered->status);
         $this->assertNotNull($recovered->license_key);
         $this->assertTrue(License::query()->find($recovered->license_key)->isActive());
+        // Unknown explicit order_id must NOT fall back to matching another pending order by amount
+        $this->withHeaders(['X-Forwarded-For' => '10.9.4.14'])
+            ->postJson('/premium/webhook', [
+                'order_id' => 'unknown-order-id',
+                'gross_amount' => $order['gross_amount'],
+                'signature' => $this->sign('unknown-order-id', $order['gross_amount']),
+            ])
+            ->assertStatus(404);
     }
 
     public function test_concurrent_pending_orders_never_share_gross_amount_for_same_package(): void
@@ -365,10 +373,14 @@ class OrderAndWebhookTest extends TestCase
         $this->assertSame(30, $paidLicense->days);
 
         // Admin revoke unbinds, then re-redeem on another device still sets 30-day expiry (NOT lifetime)
-        $this->postJson('/premium/admin/license/revoke', [
+        $adminToken = $this->postJson('/premium/admin/login', [
             'admin_key' => 'test-admin-key',
-            'key' => $reservedKey,
-        ])->assertOk();
+        ])->assertOk()->json('token');
+
+        $this->withHeaders(['X-Admin-Token' => $adminToken])
+            ->postJson('/premium/admin/license/revoke', [
+                'key' => $reservedKey,
+            ])->assertOk();
 
         $otherDevice = str_repeat('b', 16);
         $this->withHeaders(['X-Api-Key' => 'test-api-key', 'X-Forwarded-For' => '10.9.10.4'])

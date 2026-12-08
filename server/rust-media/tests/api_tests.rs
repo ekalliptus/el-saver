@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use tokio::sync::Semaphore;
+use tokio::sync::{RwLock, Semaphore};
 use tower::ServiceExt;
 use url::Url;
 
@@ -25,7 +25,7 @@ use el_saver_media::media::{
     sanitize_title,
 };
 use el_saver_media::security::{
-    sweep_expired_downloads, validate_source_url, DnsResolver, RateLimiter,
+    extract_client_ip, sweep_expired_downloads, validate_source_url, DnsResolver, RateLimiter,
 };
 use el_saver_media::threads::{
     extract_threads, parse_threads_html, validate_threads_url, HttpThreadsFetcher, ThreadsFetcher,
@@ -190,6 +190,7 @@ fn make_state(
         info_semaphore: Arc::new(Semaphore::new(8)),
         download_semaphore: Arc::new(Semaphore::new(4)),
         info_cache: InfoCache::new(Duration::from_secs(120), 64),
+        health_cache: RwLock::new(None),
     })
 }
 
@@ -1293,4 +1294,75 @@ async fn rate_limiter_evicts_expired_buckets_and_sweep_removes_stale_files() {
     let removed = sweep_expired_downloads(tmp.path(), Duration::from_millis(20)).await;
     assert_eq!(removed, 1);
     assert!(!old_file.exists());
+}
+
+#[tokio::test]
+async fn client_ip_extraction_prefers_verified_proxy_headers_and_ipv6_ssrf_blocks_6to4() {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-forwarded-for", "203.0.113.10, 172.64.10.5".parse().unwrap());
+    headers.insert("x-real-client-ip", "198.51.100.42".parse().unwrap());
+    assert_eq!(
+        extract_client_ip(&headers, Some("127.0.0.1:4567".parse::<SocketAddr>().unwrap())),
+        "198.51.100.42"
+    );
+
+    // Non-loopback peer must not trust spoofed headers
+    assert_eq!(
+        extract_client_ip(&headers, Some("192.0.2.9:4567".parse::<SocketAddr>().unwrap())),
+        "192.0.2.9"
+    );
+
+    let dns = MockDnsResolver::global_only();
+    for bad in [
+        "https://[2002:7f00:0001::1]/video",
+        "https://[::ffff:127.0.0.1]/video",
+    ] {
+        assert!(validate_source_url(bad, &dns).await.is_err(), "expected {bad} rejected");
+    }
+}
+
+#[tokio::test]
+async fn health_caches_tool_checks_and_cors_restricts_origin() {
+    struct CountingRunner(Arc<AtomicUsize>);
+    #[async_trait]
+    impl YtdlpRunner for CountingRunner {
+        async fn run(&self, _args: &[String], _timeout_secs: u64) -> Result<YtdlpOutput, String> {
+            Ok(YtdlpOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+        async fn version(&self) -> String {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            "2026.02.01".to_string()
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let state = make_state(
+        &tmp,
+        Arc::new(CountingRunner(calls.clone())),
+        Arc::new(MockThreadsFetcher::ok("")),
+    );
+    let app = build_router(state);
+
+    for _ in 0..3 {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/health")
+                    .header("origin", "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("access-control-allow-credentials").is_none());
+    }
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

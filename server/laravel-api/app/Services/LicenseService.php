@@ -49,13 +49,12 @@ class LicenseService
     {
         $key = strtoupper(trim($rawKey));
         $deviceId = $this->validateDeviceId($rawDeviceId);
-        $legacyId = $this->sanitizeLegacyDeviceId($rawLegacyId);
 
         if (preg_match(self::LICENSE_RE, $key) !== 1) {
             throw new ApiException(400, 'Format kunci tidak valid (ELS-XXXX-XXXX-XXXX)');
         }
 
-        return DB::transaction(function () use ($key, $deviceId, $legacyId) {
+        return DB::transaction(function () use ($key, $deviceId) {
             /** @var License|null $entry */
             $entry = License::query()->where('license_key', $key)->lockForUpdate()->first();
             if ($entry === null) {
@@ -72,7 +71,7 @@ class LicenseService
                 }
             }
 
-            if ($entry->device_id && $entry->device_id !== $deviceId && $entry->device_id !== $legacyId) {
+            if ($entry->device_id && $entry->device_id !== $deviceId) {
                 throw new ApiException(409, 'Kunci sudah dipakai di perangkat lain');
             }
 
@@ -90,70 +89,70 @@ class LicenseService
             }
             $entry->save();
 
-            return ['status' => 'ok', 'premium' => true];
+            return [
+                'status' => 'ok',
+                'premium' => true,
+                'expires_at' => $entry->expires_at?->utc()->toIso8601String(),
+            ];
         });
     }
 
-    public function verify(string $rawDeviceId, ?string $rawLegacyId = null): bool
+    /**
+     * @return array{premium: bool, expires_at: string|null}
+     */
+    public function verify(string $rawDeviceId, ?string $rawLegacyId = null): array
     {
         $deviceId = $this->validateDeviceId($rawDeviceId);
-        $legacyId = $this->sanitizeLegacyDeviceId($rawLegacyId);
 
-        return DB::transaction(function () use ($deviceId, $legacyId) {
-            $licenses = License::query()
-                ->where('device_id', $deviceId)
-                ->get();
+        $licenses = License::query()
+            ->where('device_id', $deviceId)
+            ->get();
 
-            foreach ($licenses as $lic) {
-                if ($lic->isActive()) {
-                    return true;
-                }
+        $activeFound = false;
+        /** @var CarbonImmutable|null $bestExpiresAt */
+        $bestExpiresAt = null;
+
+        foreach ($licenses as $lic) {
+            if (! $lic->isActive()) {
+                continue;
             }
-
-            if ($legacyId !== '') {
-                $legacyLicenses = License::query()
-                    ->where('device_id', $legacyId)
-                    ->lockForUpdate()
-                    ->get();
-
-                $migrated = false;
-                foreach ($legacyLicenses as $lic) {
-                    if ($lic->isActive()) {
-                        $lic->device_id = $deviceId;
-                        $lic->save();
-                        $migrated = true;
-                    }
-                }
-                if ($migrated) {
-                    return true;
-                }
+            $activeFound = true;
+            if ($lic->expires_at === null) {
+                return [
+                    'premium' => true,
+                    'expires_at' => null,
+                ];
             }
+            if ($bestExpiresAt === null || $lic->expires_at->greaterThan($bestExpiresAt)) {
+                $bestExpiresAt = $lic->expires_at;
+            }
+        }
 
-            return false;
-        });
+        if (! $activeFound) {
+            return [
+                'premium' => false,
+                'expires_at' => null,
+            ];
+        }
+
+        return [
+            'premium' => true,
+            'expires_at' => $bestExpiresAt?->utc()->toIso8601String(),
+        ];
     }
 
     public function trial(string $rawDeviceId, ?string $rawLegacyId = null): array
     {
         $deviceId = $this->validateDeviceId($rawDeviceId);
-        $legacyId = $this->sanitizeLegacyDeviceId($rawLegacyId);
         $trialDays = (int) config('elsaver.trial_days', 3);
 
-        return DB::transaction(function () use ($deviceId, $legacyId, $trialDays) {
+        return DB::transaction(function () use ($deviceId, $trialDays) {
             /** @var License|null $trial */
             $trial = License::query()
                 ->where('tag', self::TRIAL_TAG)
                 ->where('device_id', $deviceId)
                 ->lockForUpdate()
                 ->first();
-
-            if ($trial === null && $legacyId !== '') {
-                $trial = License::query()
-                    ->where('tag', self::TRIAL_TAG)
-                    ->where('device_id', $legacyId)
-                    ->lockForUpdate()
-                    ->first();
-            }
 
             if ($trial === null) {
                 $now = CarbonImmutable::now('UTC');
@@ -165,9 +164,6 @@ class LicenseService
                     'tag' => self::TRIAL_TAG,
                     'source' => 'trial',
                 ]);
-            } elseif ($trial->device_id !== $deviceId) {
-                $trial->device_id = $deviceId;
-                $trial->save();
             }
 
             return [

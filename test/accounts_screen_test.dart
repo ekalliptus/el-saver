@@ -8,6 +8,7 @@ import 'package:el_saver/src/features/cookie_auth/domain/entities/platform_cooki
 import 'package:el_saver/src/features/cookie_auth/domain/repositories/cookie_repo.dart';
 import 'package:el_saver/src/features/cookie_auth/presentation/bloc/account_bloc.dart';
 import 'package:el_saver/src/features/cookie_auth/presentation/bloc/account_event.dart';
+import 'package:el_saver/src/features/cookie_auth/presentation/bloc/account_state.dart';
 import 'package:el_saver/src/features/cookie_auth/presentation/screens/accounts_screen.dart';
 
 class FakeCookieRepo implements CookieRepo {
@@ -65,4 +66,35 @@ void main() {
 
     expect(find.textContaining('Logged in'), findsWidgets);
   });
+
+  test('AccountBloc keeps social cookies local without throwing on login',
+      () async {
+    var syncedToServer = false;
+    final repo = _TrackingCookieRepo(() => syncedToServer = true);
+    final bloc = AccountBloc(
+      cookieRepo: repo,
+      extractionService: CookieExtractionService(),
+    );
+
+    bloc.add(CookiesExtracted(
+      platform: SocialPlatform.tiktok,
+      cookies: const {'sessionid': 'secret-session'},
+    ));
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    expect(syncedToServer, isFalse);
+    expect(bloc.state, isA<AccountsLoaded>());
+    await bloc.close();
+  });
+}
+
+class _TrackingCookieRepo extends FakeCookieRepo {
+  final VoidCallback onSync;
+  _TrackingCookieRepo(this.onSync);
+
+  @override
+  Future<bool> syncToServer(PlatformCookie cookie) async {
+    onSync();
+    return true;
+  }
 }

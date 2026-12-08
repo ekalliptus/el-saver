@@ -44,43 +44,57 @@ class AdminDashboardTest extends TestCase
             ->json();
     }
 
-    public function test_admin_confirm_requires_admin_key_activates_and_is_idempotent(): void
+    private function adminHeaders(): array
+    {
+        $token = $this->postJson('/premium/admin/login', [
+            'admin_key' => 'test-admin-key',
+        ])->assertOk()->json('token');
+
+        return ['X-Admin-Token' => $token];
+    }
+
+    public function test_admin_confirm_requires_admin_token_activates_and_is_idempotent(): void
     {
         $order = $this->createOrder();
+        $headers = $this->adminHeaders();
 
-        $this->postJson('/premium/admin/confirm', [
-            'admin_key' => 'wrong',
-            'order_id' => $order['order_id'],
-        ])->assertStatus(403);
+        $this->withHeaders(['X-Admin-Token' => 'invalid-token'])
+            ->postJson('/premium/admin/confirm', ['order_id' => $order['order_id']])
+            ->assertStatus(401);
 
         $this->postJson('/premium/admin/confirm', [
             'admin_key' => 'test-admin-key',
             'order_id' => $order['order_id'],
-        ])->assertOk()->assertJson(['status' => 'ok', 'paid' => true]);
+        ])->assertStatus(401);
+
+        $this->withHeaders($headers)
+            ->postJson('/premium/admin/confirm', ['order_id' => $order['order_id']])
+            ->assertOk()
+            ->assertJson(['status' => 'ok', 'paid' => true]);
 
         $stored = Order::query()->find($order['order_id']);
         $lic = License::query()->find($stored->license_key);
         $this->assertSame(str_repeat('a', 16), $lic->device_id);
         $this->assertNotNull($lic->expires_at);
 
-        $this->postJson('/premium/admin/confirm', [
-            'admin_key' => 'test-admin-key',
-            'order_id' => $order['order_id'],
-        ])->assertOk()->assertJson(['status' => 'ok', 'already_paid' => true]);
+        $this->withHeaders($headers)
+            ->postJson('/premium/admin/confirm', ['order_id' => $order['order_id']])
+            ->assertOk()
+            ->assertJson(['status' => 'ok', 'already_paid' => true]);
     }
 
     public function test_license_create_validates_days_and_sets_expiry_at_redemption(): void
     {
-        $this->postJson('/premium/admin/license/create', [
-            'admin_key' => 'test-admin-key',
-            'days' => 7,
-        ])->assertStatus(400);
+        $headers = $this->adminHeaders();
 
-        $created30 = $this->postJson('/premium/admin/license/create', [
-            'admin_key' => 'test-admin-key',
-            'days' => 30,
-            'note' => 'giveaway',
-        ])->assertOk()->json();
+        $this->withHeaders($headers)
+            ->postJson('/premium/admin/license/create', ['days' => 7])
+            ->assertStatus(400);
+
+        $created30 = $this->withHeaders($headers)
+            ->postJson('/premium/admin/license/create', ['days' => 30, 'note' => 'giveaway'])
+            ->assertOk()
+            ->json();
 
         $this->assertMatchesRegularExpression(LicenseService::LICENSE_RE, $created30['key']);
         $entry30 = License::query()->find($created30['key']);
@@ -97,10 +111,10 @@ class AdminDashboardTest extends TestCase
         $this->assertLessThan(60, abs($entry30->expires_at->diffInSeconds(CarbonImmutable::now('UTC')->addDays(30))));
 
         // Lifetime key stays perpetual (expires_at = null)
-        $createdLifetime = $this->postJson('/premium/admin/license/create', [
-            'admin_key' => 'test-admin-key',
-            'days' => null,
-        ])->assertOk()->json();
+        $createdLifetime = $this->withHeaders($headers)
+            ->postJson('/premium/admin/license/create', ['days' => null])
+            ->assertOk()
+            ->json();
 
         $this->withHeaders(['X-Api-Key' => 'test-api-key'])
             ->postJson('/premium/redeem', ['key' => $createdLifetime['key'], 'device_id' => str_repeat('b', 16)])
@@ -108,10 +122,15 @@ class AdminDashboardTest extends TestCase
         $this->assertNull(License::query()->find($createdLifetime['key'])->expires_at);
     }
 
-    public function test_license_list_filters_revoke_and_delete(): void
+    public function test_license_list_filters_revoke_delete_and_excludes_pending_reservations(): void
     {
-        $c1 = $this->postJson('/premium/admin/license/create', ['admin_key' => 'test-admin-key', 'days' => 365])->json();
-        $c2 = $this->postJson('/premium/admin/license/create', ['admin_key' => 'test-admin-key'])->json();
+        $headers = $this->adminHeaders();
+
+        // Pending order creates an internal reservation key that must NOT appear in /licenses unbound list
+        $this->createOrder(str_repeat('9', 16), '10.9.9.19');
+
+        $c1 = $this->withHeaders($headers)->postJson('/premium/admin/license/create', ['days' => 365])->json();
+        $c2 = $this->withHeaders($headers)->postJson('/premium/admin/license/create', [])->json();
 
         $this->withHeaders(['X-Api-Key' => 'test-api-key'])
             ->postJson('/premium/redeem', ['key' => $c1['key'], 'device_id' => str_repeat('a', 16)])
@@ -124,18 +143,18 @@ class AdminDashboardTest extends TestCase
             'expires_at' => CarbonImmutable::parse('2024-01-02T00:00:00+00:00'),
         ]);
 
-        $this->assertCount(3, $this->postJson('/premium/admin/licenses', ['admin_key' => 'test-admin-key'])->json('licenses'));
-        $this->assertCount(1, $this->postJson('/premium/admin/licenses', ['admin_key' => 'test-admin-key', 'status' => 'unbound'])->json('licenses'));
-        $this->assertCount(2, $this->postJson('/premium/admin/licenses', ['admin_key' => 'test-admin-key', 'status' => 'bound'])->json('licenses'));
-        $this->assertCount(1, $this->postJson('/premium/admin/licenses', ['admin_key' => 'test-admin-key', 'status' => 'active'])->json('licenses'));
-        $this->assertCount(1, $this->postJson('/premium/admin/licenses', ['admin_key' => 'test-admin-key', 'status' => 'expired'])->json('licenses'));
-        $this->postJson('/premium/admin/licenses', ['admin_key' => 'test-admin-key', 'status' => 'bogus'])->assertStatus(400);
+        $this->assertCount(3, $this->withHeaders($headers)->postJson('/premium/admin/licenses', [])->json('licenses'));
+        $this->assertCount(1, $this->withHeaders($headers)->postJson('/premium/admin/licenses', ['status' => 'unbound'])->json('licenses'));
+        $this->assertCount(2, $this->withHeaders($headers)->postJson('/premium/admin/licenses', ['status' => 'bound'])->json('licenses'));
+        $this->assertCount(1, $this->withHeaders($headers)->postJson('/premium/admin/licenses', ['status' => 'active'])->json('licenses'));
+        $this->assertCount(1, $this->withHeaders($headers)->postJson('/premium/admin/licenses', ['status' => 'expired'])->json('licenses'));
+        $this->withHeaders($headers)->postJson('/premium/admin/licenses', ['status' => 'bogus'])->assertStatus(400);
 
         // Revoke unbinds & clears expiry so another device can redeem
-        $this->postJson('/premium/admin/license/revoke', [
-            'admin_key' => 'test-admin-key',
-            'key' => strtolower($c1['key']),
-        ])->assertOk()->assertJson(['unbound' => true]);
+        $this->withHeaders($headers)
+            ->postJson('/premium/admin/license/revoke', ['key' => strtolower($c1['key'])])
+            ->assertOk()
+            ->assertJson(['unbound' => true]);
 
         $revoked = License::query()->find($c1['key']);
         $this->assertNull($revoked->device_id);
@@ -148,17 +167,20 @@ class AdminDashboardTest extends TestCase
         $this->assertNotNull(License::query()->find($c1['key'])->expires_at);
 
         // Delete removes key; unknown returns 404
-        $this->postJson('/premium/admin/license/delete', ['admin_key' => 'test-admin-key', 'key' => $c2['key']])
+        $this->withHeaders($headers)
+            ->postJson('/premium/admin/license/delete', ['key' => $c2['key']])
             ->assertOk()
             ->assertJson(['deleted' => true]);
         $this->assertNull(License::query()->find($c2['key']));
 
-        $this->postJson('/premium/admin/license/revoke', ['admin_key' => 'test-admin-key', 'key' => 'ELS-ZZZZ-ZZZZ-ZZZZ'])->assertStatus(404);
-        $this->postJson('/premium/admin/license/delete', ['admin_key' => 'test-admin-key', 'key' => 'ELS-ZZZZ-ZZZZ-ZZZZ'])->assertStatus(404);
+        $this->withHeaders($headers)->postJson('/premium/admin/license/revoke', ['key' => 'ELS-ZZZZ-ZZZZ-ZZZZ'])->assertStatus(404);
+        $this->withHeaders($headers)->postJson('/premium/admin/license/delete', ['key' => 'ELS-ZZZZ-ZZZZ-ZZZZ'])->assertStatus(404);
     }
 
     public function test_orders_all_lists_every_status_with_summary_and_filters(): void
     {
+        $headers = $this->adminHeaders();
+
         $paid = $this->createOrder(str_repeat('a', 16), '10.9.9.10');
         $this->travel(1)->seconds();
         $this->createOrder(str_repeat('b', 16), '10.9.9.11');
@@ -172,11 +194,13 @@ class AdminDashboardTest extends TestCase
             'signature' => $sig,
         ])->assertOk();
 
-        $this->withHeaders(['X-Api-Key' => 'test-api-key'])
-            ->postJson('/premium/order/cancel', ['device_id' => str_repeat('c', 16), 'order_id' => $cancelled['order_id']])
-            ->assertOk();
+        $this->withHeaders($headers)
+            ->postJson('/premium/admin/order/cancel', ['order_id' => $cancelled['order_id']])
+            ->assertOk()
+            ->assertJson(['status' => 'ok', 'cancelled' => true]);
 
-        $all = $this->postJson('/premium/admin/orders/all', ['admin_key' => 'test-admin-key'])
+        $all = $this->withHeaders($headers)
+            ->postJson('/premium/admin/orders/all', [])
             ->assertOk()
             ->json();
 
@@ -189,51 +213,67 @@ class AdminDashboardTest extends TestCase
         $this->assertSame((int) $paid['gross_amount'], $all['summary']['revenue_7d']);
         $this->assertSame((int) $paid['gross_amount'], $all['summary']['revenue_30d']);
 
-        $this->assertCount(1, $this->postJson('/premium/admin/orders/all', [
-            'admin_key' => 'test-admin-key',
-            'status' => 'pending',
-        ])->json('orders'));
-
-        $this->assertCount(2, $this->postJson('/premium/admin/orders/all', [
-            'admin_key' => 'test-admin-key',
-            'limit' => 2,
-        ])->json('orders'));
-
-        $this->postJson('/premium/admin/orders/all', [
-            'admin_key' => 'test-admin-key',
-            'status' => 'bogus',
-        ])->assertStatus(400);
+        $this->assertCount(1, $this->withHeaders($headers)->postJson('/premium/admin/orders/all', ['status' => 'pending'])->json('orders'));
+        $this->assertCount(2, $this->withHeaders($headers)->postJson('/premium/admin/orders/all', ['limit' => 2])->json('orders'));
+        $this->withHeaders($headers)->postJson('/premium/admin/orders/all', ['status' => 'bogus'])->assertStatus(400);
     }
 
-    public function test_admin_log_append_list_validation_and_cap(): void
+    public function test_admin_log_append_list_validation_cap_and_ids(): void
     {
-        $this->postJson('/premium/admin/log', [
-            'admin_key' => 'test-admin-key',
-            'action' => '   ',
-        ])->assertStatus(400);
+        $headers = $this->adminHeaders();
+
+        $this->withHeaders($headers)
+            ->postJson('/premium/admin/log', ['action' => '   '])
+            ->assertStatus(400);
 
         config(['elsaver.admin_log_max_entries' => 3]);
         for ($i = 0; $i < 5; $i++) {
-            $this->postJson('/premium/admin/log', [
-                'admin_key' => 'test-admin-key',
-                'action' => "act-{$i}",
-                'detail' => $i === 4 ? 'latest detail' : null,
-            ])->assertOk();
+            $this->withHeaders($headers)
+                ->postJson('/premium/admin/log', [
+                    'action' => "act-{$i}",
+                    'detail' => $i === 4 ? 'latest detail' : null,
+                ])
+                ->assertOk();
         }
 
-        $entries = $this->postJson('/premium/admin/log/list', [
-            'admin_key' => 'test-admin-key',
-            'limit' => 10,
-        ])->assertOk()->json('entries');
+        $entries = $this->withHeaders($headers)
+            ->postJson('/premium/admin/log/list', ['limit' => 10])
+            ->assertOk()
+            ->json('entries');
 
         $this->assertSame(['act-4', 'act-3', 'act-2'], array_column($entries, 'action'));
         $this->assertSame('latest detail', $entries[0]['detail']);
+        $this->assertArrayHasKey('id', $entries[0]);
     }
 
-    public function test_all_admin_endpoints_reject_wrong_key(): void
+    public function test_admin_webhook_test_dry_run_does_not_settle_order_and_logs(): void
+    {
+        $headers = $this->adminHeaders();
+        $order = $this->createOrder(str_repeat('f', 16), '10.9.9.25');
+
+        $res = $this->withHeaders($headers)
+            ->postJson('/premium/admin/webhook/test', [
+                'gross_amount' => $order['gross_amount'],
+                'dry_run' => true,
+            ])
+            ->assertOk()
+            ->json();
+
+        $this->assertTrue($res['dry_run']);
+        $this->assertTrue($res['matched']);
+        $this->assertSame($order['order_id'], $res['order_id']);
+        $this->assertSame('pending', Order::query()->find($order['order_id'])->status);
+
+        $entries = $this->withHeaders($headers)->postJson('/premium/admin/log/list', [])->json('entries');
+        $this->assertSame('webhook-test', $entries[0]['action']);
+    }
+
+    public function test_all_admin_endpoints_reject_missing_or_invalid_token(): void
     {
         $endpoints = [
             ['/premium/admin/confirm', ['order_id' => 'abc']],
+            ['/premium/admin/order/cancel', ['order_id' => 'abc']],
+            ['/premium/admin/webhook/test', ['gross_amount' => '15037']],
             ['/premium/admin/orders', []],
             ['/premium/admin/orders/all', []],
             ['/premium/admin/licenses', []],
@@ -245,27 +285,27 @@ class AdminDashboardTest extends TestCase
         ];
 
         foreach ($endpoints as [$uri, $payload]) {
-            $this->postJson($uri, array_merge(['admin_key' => 'wrong-admin-key'], $payload))
-                ->assertStatus(403);
+            $this->postJson($uri, $payload)->assertStatus(401);
+            $this->withHeaders(['X-Admin-Token' => 'bad-token'])
+                ->postJson($uri, $payload)
+                ->assertStatus(401);
         }
     }
 
     public function test_admin_confirm_recovers_cancelled_order(): void
     {
+        $headers = $this->adminHeaders();
         $device = str_repeat('e', 16);
         $order = $this->createOrder($device, '10.9.9.20');
 
-        $this->withHeaders(['X-Api-Key' => 'test-api-key'])
-            ->postJson('/premium/order/cancel', [
-                'device_id' => $device,
-                'order_id' => $order['order_id'],
-            ])
+        $this->withHeaders($headers)
+            ->postJson('/premium/admin/order/cancel', ['order_id' => $order['order_id']])
             ->assertOk();
 
-        $this->postJson('/premium/admin/confirm', [
-            'admin_key' => 'test-admin-key',
-            'order_id' => $order['order_id'],
-        ])->assertOk()->assertJson(['status' => 'ok', 'paid' => true]);
+        $this->withHeaders($headers)
+            ->postJson('/premium/admin/confirm', ['order_id' => $order['order_id']])
+            ->assertOk()
+            ->assertJson(['status' => 'ok', 'paid' => true]);
 
         $confirmed = Order::query()->find($order['order_id']);
         $this->assertSame('paid', $confirmed->status);
@@ -275,23 +315,24 @@ class AdminDashboardTest extends TestCase
 
     public function test_orders_all_window_aggregates_distinguish_today_7d_and_30d(): void
     {
+        $headers = $this->adminHeaders();
         $oldOrder = $this->createOrder(str_repeat('1', 16), '10.9.9.21');
         $todayOrder = $this->createOrder(str_repeat('2', 16), '10.9.9.22');
 
         foreach ([$oldOrder, $todayOrder] as $o) {
-            $this->postJson('/premium/admin/confirm', [
-                'admin_key' => 'test-admin-key',
-                'order_id' => $o['order_id'],
-            ])->assertOk();
+            $this->withHeaders($headers)
+                ->postJson('/premium/admin/confirm', ['order_id' => $o['order_id']])
+                ->assertOk();
         }
 
         Order::query()->where('order_id', $oldOrder['order_id'])->update([
             'paid_at' => CarbonImmutable::now('UTC')->subDays(10),
         ]);
 
-        $summary = $this->postJson('/premium/admin/orders/all', [
-            'admin_key' => 'test-admin-key',
-        ])->assertOk()->json('summary');
+        $summary = $this->withHeaders($headers)
+            ->postJson('/premium/admin/orders/all', [])
+            ->assertOk()
+            ->json('summary');
 
         $this->assertSame(2, $summary['paid']);
         $this->assertSame(1, $summary['paid_today']);

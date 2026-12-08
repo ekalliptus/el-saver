@@ -67,9 +67,8 @@ class AdminAuthAndRotationTest extends TestCase
             ])->assertStatus(400);
 
         // Same key as active key must be rejected
-        $this->flushHeaders()
+        $this->withHeaders(['X-Admin-Token' => $token])
             ->postJson('/premium/admin/key/change', [
-                'admin_key' => 'test-admin-key',
                 'current_admin_key' => 'test-admin-key',
                 'new_admin_key' => 'test-admin-key',
             ])->assertStatus(400);
@@ -100,7 +99,7 @@ class AdminAuthAndRotationTest extends TestCase
         $this->assertMatchesRegularExpression('/^[a-f0-9]{64}$/', $rotated['token']);
         $this->assertNotSame($sessionA, $rotated['token']);
 
-        // Old .env key is permanently disabled once database credential exists
+        // Old .env key and body admin_key fallback are both disabled
         $this->flushHeaders()
             ->postJson('/premium/admin/login', [
                 'admin_key' => 'test-admin-key',
@@ -109,7 +108,7 @@ class AdminAuthAndRotationTest extends TestCase
         $this->flushHeaders()
             ->postJson('/premium/admin/orders/all', [
                 'admin_key' => 'test-admin-key',
-            ])->assertStatus(403);
+            ])->assertStatus(401);
 
         // Prior sessions A & B are invalidated
         $this->withHeaders(['X-Admin-Token' => $sessionA])
@@ -183,5 +182,14 @@ class AdminAuthAndRotationTest extends TestCase
 
         $this->assertTrue($login['must_rotate']);
         $this->assertSame('database', $login['key_source']);
+
+        // While must_rotate is true, only session/logout/key-change are permitted
+        $this->withHeaders(['X-Admin-Token' => $login['token']])
+            ->postJson('/premium/admin/session')
+            ->assertOk();
+
+        $this->withHeaders(['X-Admin-Token' => $login['token']])
+            ->postJson('/premium/admin/orders/all')
+            ->assertStatus(403);
     }
 }

@@ -94,23 +94,23 @@ class LicenseAndTrialTest extends TestCase
         $this->assertSame(1, License::query()->count());
     }
 
-    public function test_trial_rebinds_legacy_held_trial(): void
+    public function test_trial_does_not_allow_legacy_device_id_takeover(): void
     {
-        $legacy = str_repeat('a', 16);
-        $current = str_repeat('b', 16);
+        $victim = str_repeat('a', 16);
+        $attacker = str_repeat('b', 16);
 
-        $first = $this->withHeaders($this->apiHeaders('10.9.5.3'))
-            ->postJson('/premium/trial', ['device_id' => $legacy])
+        $victimTrial = $this->withHeaders($this->apiHeaders('10.9.5.3'))
+            ->postJson('/premium/trial', ['device_id' => $victim])
             ->assertOk()
             ->json();
 
-        $second = $this->withHeaders($this->apiHeaders('10.9.5.4'))
-            ->postJson('/premium/trial', ['device_id' => $current, 'legacy_device_id' => $legacy])
+        $otherTrial = $this->withHeaders($this->apiHeaders('10.9.5.4'))
+            ->postJson('/premium/trial', ['device_id' => $attacker, 'legacy_device_id' => $victim])
             ->assertOk()
             ->json();
 
-        $this->assertSame($first['trial_key'], $second['trial_key']);
-        $this->assertSame($current, License::query()->find($first['trial_key'])->device_id);
+        $this->assertNotSame($victimTrial['trial_key'], $otherTrial['trial_key']);
+        $this->assertSame($victim, License::query()->find($victimTrial['trial_key'])->device_id);
     }
 
     public function test_trial_expires_then_device_is_not_premium(): void
@@ -128,68 +128,44 @@ class LicenseAndTrialTest extends TestCase
         $this->withHeaders($this->apiHeaders('10.9.5.5'))
             ->postJson('/premium/verify', ['device_id' => $device])
             ->assertOk()
-            ->assertJson(['premium' => false]);
+            ->assertJson(['premium' => false, 'expires_at' => null]);
     }
 
-    public function test_trial_device_counts_as_premium_in_verify(): void
+    public function test_trial_device_counts_as_premium_and_returns_expires_at(): void
     {
         $device = str_repeat('f', 16);
-        $this->withHeaders($this->apiHeaders('10.9.5.6'))
+        $trial = $this->withHeaders($this->apiHeaders('10.9.5.6'))
             ->postJson('/premium/trial', ['device_id' => $device])
-            ->assertOk();
+            ->assertOk()
+            ->json();
 
         $this->withHeaders($this->apiHeaders('10.9.5.6'))
             ->postJson('/premium/verify', ['device_id' => $device])
             ->assertOk()
-            ->assertJson(['premium' => true]);
+            ->assertJson(['premium' => true, 'expires_at' => $trial['expires_at']]);
     }
 
-    public function test_verify_migrates_legacy_binding_only_for_matching_legacy_id(): void
+    public function test_verify_and_redeem_reject_legacy_device_id_hijack(): void
     {
-        $legacy = str_repeat('a', 16);
-        $current = str_repeat('b', 16);
-        License::query()->create(['license_key' => 'ELS-AAAA-BBBB-CCCC', 'device_id' => $legacy]);
+        $victim = str_repeat('a', 16);
+        $attacker = str_repeat('b', 16);
+        $key = 'ELS-AAAA-BBBB-CCCC';
+        License::query()->create(['license_key' => $key, 'device_id' => $victim]);
 
         $this->withHeaders($this->apiHeaders('10.9.6.1'))
-            ->postJson('/premium/verify', ['device_id' => $current, 'legacy_device_id' => $legacy])
-            ->assertOk()
-            ->assertJson(['premium' => true]);
-
-        $this->assertSame($current, License::query()->find('ELS-AAAA-BBBB-CCCC')->device_id);
-
-        // Foreign device cannot claim someone else's license via forged legacy_device_id mismatch.
-        License::query()->create(['license_key' => 'ELS-AAAA-BBBB-CCCD', 'device_id' => str_repeat('c', 16)]);
-        $this->withHeaders($this->apiHeaders('10.9.6.2'))
-            ->postJson('/premium/verify', ['device_id' => str_repeat('d', 16), 'legacy_device_id' => str_repeat('e', 16)])
+            ->postJson('/premium/verify', ['device_id' => $attacker, 'legacy_device_id' => $victim])
             ->assertOk()
             ->assertJson(['premium' => false]);
-        $this->assertSame(str_repeat('c', 16), License::query()->find('ELS-AAAA-BBBB-CCCD')->device_id);
-    }
-
-    public function test_redeem_rebinds_legacy_bound_key_and_blocks_foreign(): void
-    {
-        $key = 'ELS-DDDD-EEEE-FFFF';
-        License::query()->create(['license_key' => $key, 'device_id' => str_repeat('a', 16)]);
+        $this->assertSame($victim, License::query()->find($key)->device_id);
 
         $this->withHeaders($this->apiHeaders('10.9.6.3'))
             ->postJson('/premium/redeem', [
                 'key' => $key,
-                'device_id' => str_repeat('b', 16),
-                'legacy_device_id' => str_repeat('a', 16),
-            ])
-            ->assertOk()
-            ->assertJson(['premium' => true]);
-        $this->assertSame(str_repeat('b', 16), License::query()->find($key)->device_id);
-
-        $key2 = 'ELS-GGGG-HHHH-IIII';
-        License::query()->create(['license_key' => $key2, 'device_id' => str_repeat('a', 16)]);
-        $this->withHeaders($this->apiHeaders('10.9.6.4'))
-            ->postJson('/premium/redeem', [
-                'key' => $key2,
-                'device_id' => str_repeat('b', 16),
-                'legacy_device_id' => str_repeat('c', 16),
+                'device_id' => $attacker,
+                'legacy_device_id' => $victim,
             ])
             ->assertStatus(409);
+        $this->assertSame($victim, License::query()->find($key)->device_id);
     }
 
     public function test_redeem_rejects_expired_license(): void

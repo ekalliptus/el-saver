@@ -7,6 +7,7 @@ use App\Models\License;
 use App\Models\Order;
 use App\Models\Package;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 
@@ -88,64 +89,78 @@ class OrderService
             (int) config('elsaver.webhook_amount_match_max_age_hours', 48)
         );
 
-        [$orderId, $grossAmount] = DB::transaction(function () use ($deviceId, $pkg, $freshCutoff) {
-            $this->sweepStalePending();
+        $orderId = '';
+        $grossAmount = '';
+        $maxTxRetries = 3;
+        for ($txAttempt = 0; $txAttempt < $maxTxRetries; $txAttempt++) {
+            try {
+                [$orderId, $grossAmount] = DB::transaction(function () use ($deviceId, $pkg, $freshCutoff) {
+                    $this->sweepStalePending();
 
-            $pendingCount = Order::query()
-                ->where('device_id', $deviceId)
-                ->where('status', 'pending')
-                ->lockForUpdate()
-                ->get(['order_id'])
-                ->count();
-
-            $cap = (int) config('elsaver.max_pending_orders_per_device', 3);
-            if ($pendingCount >= $cap) {
-                throw new ApiException(
-                    429,
-                    'Terlalu banyak order belum dibayar; tunggu atau selesaikan order lama'
-                );
-            }
-
-            $attempts = 0;
-            do {
-                $candidateId = bin2hex(random_bytes(8));
-                $suffix = $this->qris->uniqueSuffix($candidateId);
-                $candidateAmount = (string) ($pkg->price + $suffix);
-                $collision = Order::query()->where('order_id', $candidateId)->exists()
-                    || Order::query()
+                    $pendingCount = Order::query()
+                        ->where('device_id', $deviceId)
                         ->where('status', 'pending')
-                        ->where('gross_amount', $candidateAmount)
-                        ->where('created_at', '>', $freshCutoff)
-                        ->exists();
-                $attempts++;
-            } while ($collision && $attempts < 40);
+                        ->lockForUpdate()
+                        ->get(['order_id'])
+                        ->count();
 
-            if ($collision) {
-                throw new ApiException(503, 'Antrean pembayaran sedang penuh, coba lagi beberapa saat');
+                    $cap = (int) config('elsaver.max_pending_orders_per_device', 3);
+                    if ($pendingCount >= $cap) {
+                        throw new ApiException(
+                            429,
+                            'Terlalu banyak order belum dibayar; tunggu atau selesaikan order lama'
+                        );
+                    }
+
+                    $attempts = 0;
+                    do {
+                        $candidateId = bin2hex(random_bytes(8));
+                        $suffix = $this->qris->uniqueSuffix($candidateId);
+                        $candidateAmount = (string) ($pkg->price + $suffix);
+                        $collision = Order::query()->where('order_id', $candidateId)->exists()
+                            || Order::query()
+                                ->where('status', 'pending')
+                                ->where('gross_amount', $candidateAmount)
+                                ->where('created_at', '>', $freshCutoff)
+                                ->exists();
+                        $attempts++;
+                    } while ($collision && $attempts < 40);
+
+                    if ($collision) {
+                        throw new ApiException(503, 'Antrean pembayaran sedang penuh, coba lagi beberapa saat');
+                    }
+
+                    $licenseKey = $this->licenses->generateUniqueKey();
+                    License::query()->create([
+                        'license_key' => $licenseKey,
+                        'device_id' => null,
+                        'redeemed_at' => null,
+                        'days' => $pkg->days,
+                        'source' => 'order',
+                    ]);
+
+                    Order::query()->create([
+                        'order_id' => $candidateId,
+                        'device_id' => $deviceId,
+                        'package_id' => $pkg->id,
+                        'price' => $pkg->price,
+                        'gross_amount' => $candidateAmount,
+                        'status' => 'pending',
+                        'license_key' => $licenseKey,
+                        'paid_at' => null,
+                    ]);
+
+                    return [$candidateId, $candidateAmount];
+                });
+                break;
+            } catch (QueryException $e) {
+                $sqlState = (string) ($e->errorInfo[0] ?? $e->getCode());
+                if ($txAttempt < $maxTxRetries - 1 && in_array($sqlState, ['23505', '23000'], true)) {
+                    continue;
+                }
+                throw $e;
             }
-
-            $licenseKey = $this->licenses->generateUniqueKey();
-            License::query()->create([
-                'license_key' => $licenseKey,
-                'device_id' => null,
-                'redeemed_at' => null,
-                'days' => $pkg->days,
-                'source' => 'order',
-            ]);
-
-            Order::query()->create([
-                'order_id' => $candidateId,
-                'device_id' => $deviceId,
-                'package_id' => $pkg->id,
-                'price' => $pkg->price,
-                'gross_amount' => $candidateAmount,
-                'status' => 'pending',
-                'license_key' => $licenseKey,
-                'paid_at' => null,
-            ]);
-
-            return [$candidateId, $candidateAmount];
-        });
+        }
 
         $qrisPayload = $this->qris->toDynamic($staticQris, $grossAmount);
 
@@ -160,12 +175,19 @@ class OrderService
         ];
     }
 
-    public function getOrderStatus(string $orderId): array
+    public function getOrderStatus(string $orderId, ?string $rawDeviceId = null): array
     {
         /** @var Order|null $order */
         $order = Order::query()->with(['package', 'license'])->find($orderId);
         if ($order === null) {
             throw new ApiException(404, 'Order tidak ditemukan');
+        }
+
+        if ($rawDeviceId !== null && trim($rawDeviceId) !== '') {
+            $deviceId = $this->licenses->validateDeviceId($rawDeviceId);
+            if ($order->device_id !== $deviceId) {
+                throw new ApiException(403, 'Order bukan milik perangkat ini');
+            }
         }
 
         $staticQris = trim((string) config('elsaver.static_qris', ''));
@@ -227,13 +249,28 @@ class OrderService
     {
         $deviceId = $this->licenses->validateDeviceId($rawDeviceId);
 
-        return DB::transaction(function () use ($deviceId, $orderId) {
+        return $this->performCancel($orderId, $deviceId);
+    }
+
+    public function adminCancelOrder(string $orderId): array
+    {
+        $normalized = trim($orderId);
+        if ($normalized === '') {
+            throw new ApiException(400, 'order_id wajib diisi');
+        }
+
+        return $this->performCancel($normalized, null);
+    }
+
+    private function performCancel(string $orderId, ?string $expectedDeviceId): array
+    {
+        return DB::transaction(function () use ($orderId, $expectedDeviceId) {
             /** @var Order|null $order */
             $order = Order::query()->where('order_id', $orderId)->lockForUpdate()->first();
             if ($order === null) {
                 throw new ApiException(404, 'Order tidak ditemukan');
             }
-            if ($order->device_id !== $deviceId) {
+            if ($expectedDeviceId !== null && $order->device_id !== $expectedDeviceId) {
                 throw new ApiException(403, 'Order bukan milik perangkat ini');
             }
             if ($order->status !== 'pending') {
@@ -252,6 +289,44 @@ class OrderService
 
             return ['status' => 'ok', 'cancelled' => true];
         });
+    }
+
+    /**
+     * Dry-run lookup for admin webhook tester without mutating any order.
+     *
+     * @return array{matched: bool, order_id: string|null, package_id: string|null, gross_amount: string}
+     */
+    public function dryRunWebhookMatch(string $grossAmount): array
+    {
+        $candidate = $this->findPendingOrderByAmount($grossAmount, lockForUpdate: false);
+
+        return [
+            'matched' => $candidate !== null,
+            'order_id' => $candidate?->order_id,
+            'package_id' => $candidate?->package_id,
+            'gross_amount' => $grossAmount,
+        ];
+    }
+
+    private function findPendingOrderByAmount(string $grossAmount, bool $lockForUpdate): ?Order
+    {
+        $cutoff = CarbonImmutable::now('UTC')->subHours((int) config('elsaver.webhook_amount_match_max_age_hours', 48));
+        $query = Order::query()
+            ->where('status', 'pending')
+            ->where('created_at', '>', $cutoff)
+            ->orderByDesc('created_at');
+
+        if ($lockForUpdate) {
+            $query->lockForUpdate();
+        }
+
+        foreach ($query->get() as $candidate) {
+            if ($this->amountsMatch($candidate->gross_amount, $grossAmount)) {
+                return $candidate;
+            }
+        }
+
+        return null;
     }
 
     public function processWebhook(array $payload): array
@@ -294,26 +369,14 @@ class OrderService
 
             if ($orderId !== '') {
                 $order = Order::query()->where('order_id', $orderId)->lockForUpdate()->first();
-                if ($order !== null && $grossAmount !== '' && ! $this->amountsMatch($grossAmount, $order->gross_amount)) {
+                if ($order === null) {
+                    throw new ApiException(404, 'Order tidak ditemukan');
+                }
+                if ($grossAmount !== '' && ! $this->amountsMatch($grossAmount, $order->gross_amount)) {
                     throw new ApiException(409, 'Jumlah pembayaran tidak cocok dengan order');
                 }
-            }
-
-            if ($order === null && $grossAmount !== '') {
-                $cutoff = CarbonImmutable::now('UTC')->subHours((int) config('elsaver.webhook_amount_match_max_age_hours', 48));
-                $candidates = Order::query()
-                    ->where('status', 'pending')
-                    ->where('created_at', '>', $cutoff)
-                    ->orderByDesc('created_at')
-                    ->lockForUpdate()
-                    ->get();
-
-                foreach ($candidates as $candidate) {
-                    if ($this->amountsMatch($candidate->gross_amount, $grossAmount)) {
-                        $order = $candidate;
-                        break;
-                    }
-                }
+            } elseif ($grossAmount !== '') {
+                $order = $this->findPendingOrderByAmount($grossAmount, lockForUpdate: true);
             }
 
             if ($order === null) {

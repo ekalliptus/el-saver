@@ -44,12 +44,10 @@ class PremiumController extends Controller
 
     public function verify(Request $request): JsonResponse
     {
-        $premium = $this->licenses->verify(
+        return response()->json($this->licenses->verify(
             (string) $request->input('device_id', ''),
             $request->input('legacy_device_id'),
-        );
-
-        return response()->json(['premium' => $premium]);
+        ));
     }
 
     public function trial(Request $request): JsonResponse
@@ -68,9 +66,14 @@ class PremiumController extends Controller
         ));
     }
 
-    public function orderStatus(string $orderId): JsonResponse
+    public function orderStatus(Request $request, string $orderId): JsonResponse
     {
-        return response()->json($this->orders->getOrderStatus($orderId));
+        $rawDeviceId = $request->query('device_id') ?? $request->header('X-Device-Id');
+
+        return response()->json($this->orders->getOrderStatus(
+            $orderId,
+            is_string($rawDeviceId) ? $rawDeviceId : null,
+        ));
     }
 
     public function orderHistory(Request $request): JsonResponse

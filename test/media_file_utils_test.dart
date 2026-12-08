@@ -12,6 +12,9 @@ void main() {
     expect(MediaFileUtils.detectExtension([
       0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
     ]), '.png');
+    expect(MediaFileUtils.detectExtension([
+      0x4F, 0x67, 0x67, 0x53, 0, 2, 0, 0,
+    ]), '.ogg');
   });
 
   test('rejects HTML or JSON download bodies', () {

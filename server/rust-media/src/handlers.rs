@@ -2,7 +2,7 @@ use std::io::SeekFrom;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Extension, Path as AxumPath, State};
@@ -12,7 +12,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
@@ -32,6 +32,16 @@ use crate::security::{
 use crate::threads::{extract_threads, is_threads_url, threads_info_response, ThreadsFetcher};
 use crate::ytdlp::YtdlpRunner;
 
+const HEALTH_CACHE_TTL: Duration = Duration::from_secs(300);
+const FILES_RATE_LIMIT: (usize, u64) = (120, 60);
+
+#[derive(Debug, Clone)]
+pub struct CachedHealth {
+    pub version: String,
+    pub ffmpeg_available: bool,
+    pub deno_available: bool,
+}
+
 pub struct AppState {
     pub config: crate::config::AppConfig,
     pub rate_limiter: RateLimiter,
@@ -41,6 +51,7 @@ pub struct AppState {
     pub info_semaphore: Arc<Semaphore>,
     pub download_semaphore: Arc<Semaphore>,
     pub info_cache: InfoCache,
+    pub health_cache: RwLock<Option<(Instant, CachedHealth)>>,
 }
 
 fn default_quality() -> String {
@@ -351,6 +362,40 @@ async fn find_token_file(download_dir: &Path, token: &str, exact_ext: Option<&st
     None
 }
 
+struct TokenCleanupGuard {
+    download_dir: PathBuf,
+    token: String,
+    armed: bool,
+}
+
+impl TokenCleanupGuard {
+    fn new(download_dir: PathBuf, token: String) -> Self {
+        Self {
+            download_dir,
+            token,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TokenCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let dir = self.download_dir.clone();
+            let token = std::mem::take(&mut self.token);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    cleanup_token_files(&dir, &token).await;
+                });
+            }
+        }
+    }
+}
+
 async fn download_and_serve(
     state: &AppState,
     url: &str,
@@ -365,6 +410,7 @@ async fn download_and_serve(
     }
 
     let token = Uuid::new_v4().simple().to_string();
+    let mut cleanup_guard = TokenCleanupGuard::new(state.config.download_dir.clone(), token.clone());
     let out_tmpl = state
         .config
         .download_dir
@@ -429,6 +475,7 @@ async fn download_and_serve(
     }
     .await;
 
+    cleanup_guard.disarm();
     if result.is_err() {
         cleanup_token_files(&state.config.download_dir, &token).await;
     }
@@ -525,9 +572,21 @@ fn parse_byte_range(raw: &str, total: u64) -> Result<Option<(u64, u64)>, ()> {
 
 pub async fn serve_file(
     State(state): State<Arc<AppState>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     AxumPath(filename): AxumPath<String>,
 ) -> Response {
+    if let Err(resp) = check_rate_limit(
+        &headers,
+        connect_info,
+        &state,
+        "files",
+        FILES_RATE_LIMIT.0,
+        FILES_RATE_LIMIT.1,
+    ) {
+        return resp;
+    }
+
     let Some(filepath) = resolve_served_file(&state.config.download_dir, &filename) else {
         return simple_error(StatusCode::NOT_FOUND, "File not found");
     };
@@ -597,11 +656,33 @@ pub async fn serve_file(
 }
 
 pub async fn health(State(state): State<Arc<AppState>>) -> Response {
-    let (version, ffmpeg_available, deno_available) = tokio::join!(
-        state.ytdlp.version(),
-        state.ytdlp.ffmpeg_available(),
-        state.ytdlp.deno_available()
-    );
+    let cached = {
+        let guard = state.health_cache.read().await;
+        guard
+            .as_ref()
+            .filter(|(captured_at, _)| captured_at.elapsed() < HEALTH_CACHE_TTL)
+            .map(|(_, entry)| entry.clone())
+    };
+
+    let info = match cached {
+        Some(entry) => entry,
+        None => {
+            let (version, ffmpeg_available, deno_available) = tokio::join!(
+                state.ytdlp.version(),
+                state.ytdlp.ffmpeg_available(),
+                state.ytdlp.deno_available()
+            );
+            let fresh = CachedHealth {
+                version,
+                ffmpeg_available,
+                deno_available,
+            };
+            let mut guard = state.health_cache.write().await;
+            *guard = Some((Instant::now(), fresh.clone()));
+            fresh
+        }
+    };
+
     let max_downloads = state.config.max_concurrent_downloads;
     let active_downloads = max_downloads.saturating_sub(state.download_semaphore.available_permits());
 
@@ -609,9 +690,9 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Response {
         StatusCode::OK,
         Json(json!({
             "status": "ok",
-            "ytdlp_version": version,
-            "ffmpeg_available": ffmpeg_available,
-            "deno_available": deno_available,
+            "ytdlp_version": info.version,
+            "ffmpeg_available": info.ffmpeg_available,
+            "deno_available": info.deno_available,
             "active_downloads": active_downloads,
             "max_concurrent_downloads": max_downloads,
         })),

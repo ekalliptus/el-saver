@@ -1,11 +1,18 @@
 class MediaFileUtils {
   static String? detectExtension(List<int> bytes) {
-    if (bytes.length < 8) return null;
-    if (bytes[4] == 0x66 &&
+    if (bytes.length < 4) return null;
+    if (bytes.length >= 8 &&
+        bytes[4] == 0x66 &&
         bytes[5] == 0x74 &&
         bytes[6] == 0x79 &&
         bytes[7] == 0x70) {
       return '.mp4';
+    }
+    if (bytes[0] == 0x4F &&
+        bytes[1] == 0x67 &&
+        bytes[2] == 0x67 &&
+        bytes[3] == 0x53) {
+      return '.ogg';
     }
     if (bytes[0] == 0x1A &&
         bytes[1] == 0x45 &&

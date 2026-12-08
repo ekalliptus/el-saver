@@ -8,6 +8,7 @@ use App\Models\License;
 use App\Models\Order;
 use App\Services\AdminAuthService;
 use App\Services\LicenseService;
+use App\Services\OrderService;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -18,6 +19,7 @@ class AdminController extends Controller
     public function __construct(
         private readonly LicenseService $licenses,
         private readonly AdminAuthService $auth,
+        private readonly OrderService $orders,
     ) {}
 
     public function login(Request $request): JsonResponse
@@ -118,6 +120,62 @@ class AdminController extends Controller
         return response()->json($result);
     }
 
+    public function cancelOrder(Request $request): JsonResponse
+    {
+        return response()->json(
+            $this->orders->adminCancelOrder((string) $request->input('order_id', ''))
+        );
+    }
+
+    public function webhookTest(Request $request): JsonResponse
+    {
+        $grossAmount = trim((string) $request->input('gross_amount', ''));
+        if (preg_match('/^\d{3,9}$/', $grossAmount) !== 1) {
+            throw new ApiException(400, 'Nominal tidak valid (3-9 digit angka)');
+        }
+
+        $dryRunRaw = $request->input('dry_run', true);
+        $dryRun = filter_var($dryRunRaw, FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE) ?? true;
+
+        if ($dryRun) {
+            $match = $this->orders->dryRunWebhookMatch($grossAmount);
+            $detail = $match['matched']
+                ? "dry_run nominal={$grossAmount} matched={$match['order_id']}"
+                : "dry_run nominal={$grossAmount} matched=none";
+            $this->appendLogInternal('webhook-test', $detail);
+
+            return response()->json([
+                'status' => 'ok',
+                'dry_run' => true,
+                ...$match,
+            ]);
+        }
+
+        $secret = (string) config('elsaver.webhook_secret', '');
+        if ($secret === '') {
+            throw new ApiException(503, 'Webhook belum dikonfigurasi');
+        }
+
+        $timestamp = CarbonImmutable::now('UTC')->timestamp;
+        $signature = hash_hmac('sha256', "|{$grossAmount}|{$timestamp}", $secret);
+
+        $result = $this->orders->processWebhook([
+            'gross_amount' => $grossAmount,
+            'timestamp' => $timestamp,
+            'signature' => $signature,
+        ]);
+
+        $this->appendLogInternal(
+            'webhook-test-live',
+            "live nominal={$grossAmount} order=".(string) ($result['order_id'] ?? 'unknown')
+        );
+
+        return response()->json([
+            ...$result,
+            'dry_run' => false,
+        ]);
+    }
+
     public function orders(): JsonResponse
     {
         $pending = Order::query()
@@ -156,7 +214,7 @@ class AdminController extends Controller
         $cancelled = (int) ($countsByStatus['cancelled'] ?? 0);
         $total = $pending + $paid + $cancelled;
 
-        $todayStart = $now->startOfDay();
+        $todayStart = CarbonImmutable::now('Asia/Jakarta')->startOfDay()->utc();
         $todayStats = $this->paidWindowStats($todayStart, $todayStart->addDay(), inclusiveEnd: false);
         $stats7d = $this->paidWindowStats($now->subDays(7), null, inclusiveStart: false);
         $stats30d = $this->paidWindowStats($now->subDays(30), null, inclusiveStart: false);
@@ -210,7 +268,7 @@ class AdminController extends Controller
         bool $inclusiveEnd = true,
     ): array {
         $sumExpr = DB::getDriverName() === 'pgsql'
-            ? 'COUNT(*) as cnt, COALESCE(SUM(FLOOR(gross_amount::numeric)), 0) as rev'
+            ? "COUNT(*) as cnt, COALESCE(SUM(CASE WHEN gross_amount ~ '^[0-9]+(\\.[0-9]+)?$' THEN FLOOR(gross_amount::numeric) ELSE 0 END), 0) as rev"
             : 'COUNT(*) as cnt, COALESCE(SUM(CAST(gross_amount AS INTEGER)), 0) as rev';
 
         $row = Order::query()
@@ -234,7 +292,15 @@ class AdminController extends Controller
             throw new ApiException(400, 'Status filter tidak dikenal');
         }
 
-        $all = License::query()->get();
+        $reservedPendingKeys = Order::query()
+            ->where('status', 'pending')
+            ->whereNotNull('license_key')
+            ->pluck('license_key')
+            ->all();
+
+        $all = License::query()
+            ->when($reservedPendingKeys !== [], fn ($q) => $q->whereNotIn('license_key', $reservedPendingKeys))
+            ->get();
         $total = $all->count();
         $rows = [];
 
@@ -364,6 +430,33 @@ class AdminController extends Controller
             throw new ApiException(400, 'detail terlalu panjang (maks 280 karakter)');
         }
 
+        $this->appendLogInternal($action, $detail);
+
+        return response()->json(['status' => 'ok']);
+    }
+
+    public function logList(Request $request): JsonResponse
+    {
+        $limit = max(1, min(200, (int) $request->input('limit', 50)));
+
+        $entries = AdminLog::query()
+            ->orderByDesc('id')
+            ->limit($limit)
+            ->get()
+            ->map(fn (AdminLog $log) => [
+                'id' => $log->id,
+                'ts' => $log->ts?->utc()->toIso8601String(),
+                'action' => $log->action,
+                'detail' => $log->detail,
+            ])
+            ->values()
+            ->all();
+
+        return response()->json(['entries' => $entries]);
+    }
+
+    private function appendLogInternal(string $action, ?string $detail): void
+    {
         $maxEntries = max(1, (int) config('elsaver.admin_log_max_entries', 1000));
 
         DB::transaction(function () use ($action, $detail, $maxEntries) {
@@ -383,26 +476,5 @@ class AdminController extends Controller
                 AdminLog::query()->whereIn('id', $oldIds)->delete();
             }
         });
-
-        return response()->json(['status' => 'ok']);
-    }
-
-    public function logList(Request $request): JsonResponse
-    {
-        $limit = max(1, min(200, (int) $request->input('limit', 50)));
-
-        $entries = AdminLog::query()
-            ->orderByDesc('id')
-            ->limit($limit)
-            ->get()
-            ->map(fn (AdminLog $log) => [
-                'ts' => $log->ts?->utc()->toIso8601String(),
-                'action' => $log->action,
-                'detail' => $log->detail,
-            ])
-            ->values()
-            ->all();
-
-        return response()->json(['entries' => $entries]);
     }
 }

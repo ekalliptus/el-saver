@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{RwLock, Semaphore};
 use tracing::{error, info};
 
 use el_saver_media::build_router;
@@ -48,6 +48,7 @@ async fn main() {
             Duration::from_secs(config.info_cache_ttl_secs),
             config.info_cache_max_entries,
         ),
+        health_cache: RwLock::new(None),
         config,
         rate_limiter: RateLimiter::default(),
         dns: Arc::new(SystemDnsResolver),

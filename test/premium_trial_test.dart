@@ -125,4 +125,40 @@ void main() {
 
     await LanguageService.instance.changeLanguage(prevLang);
   });
+
+  test('verify activates background payment when previously non-premium and enforces stored expiry offline',
+      () async {
+    final stored = <String, String>{};
+    final service = PremiumService(
+      dio: _mockTrialDio({
+        'premium': true,
+        'expires_at': fixedNow.add(const Duration(days: 30)).toIso8601String(),
+      }),
+      readStorage: (k) async => stored[k],
+      writeStorage: (k, v) async => stored[k] = v,
+      resolveDeviceId: () async => '0123456789abcdef',
+      clock: () => fixedNow,
+    );
+
+    expect(service.isPremium, isFalse);
+    await service.verify();
+    expect(service.isPremium, isTrue);
+    expect(stored['premium_expires_at'], isNotNull);
+
+    // Later clock past expiry clears cached entitlement on cold start even offline
+    final expiredStored = <String, String>{
+      'premium_license': 'ELS-1111-2222-3333',
+      'premium_expires_at':
+          fixedNow.subtract(const Duration(minutes: 5)).toIso8601String(),
+    };
+    final expiredService = PremiumService(
+      readStorage: (k) async => expiredStored[k],
+      writeStorage: (k, v) async => expiredStored[k] = v,
+      resolveDeviceId: () async => '0123456789abcdef',
+      clock: () => fixedNow,
+    );
+    await expiredService.initialize();
+    expect(expiredService.isPremium, isFalse);
+    expect(expiredStored['premium_license'], isEmpty);
+  });
 }

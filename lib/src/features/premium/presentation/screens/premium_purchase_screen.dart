@@ -147,7 +147,8 @@ class _PremiumPurchaseScreenState extends State<PremiumPurchaseScreen> {
       }
       try {
         final status = await _premium.pollOrder(_order!.orderId);
-        if (status == 'paid' && mounted && !_settled) {
+        if (!mounted || _settled) return;
+        if (status == 'paid') {
           _settled = true;
           timer.cancel();
           buildToast(
@@ -155,6 +156,13 @@ class _PremiumPurchaseScreenState extends State<PremiumPurchaseScreen> {
             type: ToastType.success,
           );
           Navigator.of(context).pop(true);
+        } else if (status == 'cancelled') {
+          timer.cancel();
+          setState(() => _order = null);
+          buildToast(
+            msg: 'Order dibatalkan atau kedaluwarsa. Silakan buat order baru.',
+            type: ToastType.error,
+          );
         }
       } catch (_) {
         // transient network error: keep polling
@@ -165,7 +173,8 @@ class _PremiumPurchaseScreenState extends State<PremiumPurchaseScreen> {
   Future<void> _checkNow() async {
     try {
       final status = await _premium.pollOrder(_order!.orderId);
-      if (status == 'paid' && mounted && !_settled) {
+      if (!mounted || _settled) return;
+      if (status == 'paid') {
         _settled = true;
         _pollTimer?.cancel();
         buildToast(
@@ -173,7 +182,14 @@ class _PremiumPurchaseScreenState extends State<PremiumPurchaseScreen> {
           type: ToastType.success,
         );
         Navigator.of(context).pop(true);
-      } else if (!_settled) {
+      } else if (status == 'cancelled') {
+        _pollTimer?.cancel();
+        setState(() => _order = null);
+        buildToast(
+          msg: 'Order dibatalkan atau kedaluwarsa. Silakan buat order baru.',
+          type: ToastType.error,
+        );
+      } else {
         buildToast(
           msg: AppStrings.paymentNotConfirmedYet,
           type: ToastType.info,
@@ -270,7 +286,13 @@ class _PremiumPurchaseScreenState extends State<PremiumPurchaseScreen> {
                           _pendingOrder = null;
                         });
                         _startPolling();
-                      } catch (_) {}
+                      } catch (e) {
+                        if (!mounted) return;
+                        buildToast(
+                          msg: _describeOrderError(e),
+                          type: ToastType.error,
+                        );
+                      }
                     },
                     child: Text(AppStrings.resumePayment),
                   ),
