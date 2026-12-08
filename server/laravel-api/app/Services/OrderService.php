@@ -8,6 +8,7 @@ use App\Models\Order;
 use App\Models\Package;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 
@@ -340,23 +341,53 @@ class OrderService
         $grossAmount = isset($payload['gross_amount']) ? (string) $payload['gross_amount'] : '';
         $status = (string) ($payload['status'] ?? 'settlement');
         $timestamp = $payload['timestamp'] ?? null;
+        $nonce = isset($payload['nonce']) ? trim((string) $payload['nonce']) : '';
         $signature = (string) ($payload['signature'] ?? '');
 
-        $base = "{$orderId}|{$grossAmount}";
-        if ($timestamp !== null && $timestamp !== '') {
+        $requireV2 = (bool) config('elsaver.webhook_require_v2', false);
+        $tolerance = (int) config('elsaver.webhook_timestamp_tolerance_seconds', 300);
+        $isV2 = $nonce !== '' || ((int) ($payload['sig_version'] ?? 0) === 2);
+
+        if ($requireV2 && ! $isV2) {
+            throw new ApiException(403, 'Webhook v2 signature diperlukan');
+        }
+
+        if ($isV2) {
+            if (preg_match('/^[A-Za-z0-9._-]{8,128}$/', $nonce) !== 1) {
+                throw new ApiException(403, 'Nonce webhook tidak valid');
+            }
+            if ($timestamp === null || $timestamp === '' || ! is_numeric((string) $timestamp)) {
+                throw new ApiException(403, 'Timestamp webhook kedaluwarsa');
+            }
             $tsInt = (int) $timestamp;
-            $tolerance = (int) config('elsaver.webhook_timestamp_tolerance_seconds', 300);
             if (abs(CarbonImmutable::now('UTC')->timestamp - $tsInt) > $tolerance) {
                 throw new ApiException(403, 'Timestamp webhook kedaluwarsa');
             }
-            $msg = "{$base}|{$tsInt}";
+            $msg = "{$orderId}|{$grossAmount}|{$status}|{$tsInt}|{$nonce}";
+            $expected = hash_hmac('sha256', $msg, $secret);
+            if ($signature === '' || ! hash_equals($expected, $signature)) {
+                throw new ApiException(403, 'Signature tidak valid');
+            }
+            $nonceKey = 'elsaver:wh_nonce:'.hash('sha256', $nonce);
+            if (! Cache::add($nonceKey, 1, max(60, $tolerance * 2))) {
+                throw new ApiException(409, 'Webhook replay terdeteksi');
+            }
         } else {
-            $msg = $base;
-        }
+            $base = "{$orderId}|{$grossAmount}";
+            if ($timestamp !== null && $timestamp !== '') {
+                $tsInt = (int) $timestamp;
+                if (abs(CarbonImmutable::now('UTC')->timestamp - $tsInt) > $tolerance) {
+                    throw new ApiException(403, 'Timestamp webhook kedaluwarsa');
+                }
+                $msg = "{$base}|{$tsInt}";
+            } else {
+                $msg = $base;
+            }
 
-        $expected = hash_hmac('sha256', $msg, $secret);
-        if ($signature === '' || ! hash_equals($expected, $signature)) {
-            throw new ApiException(403, 'Signature tidak valid');
+            $expected = hash_hmac('sha256', $msg, $secret);
+            if ($signature === '' || ! hash_equals($expected, $signature)) {
+                throw new ApiException(403, 'Signature tidak valid');
+            }
         }
 
         if (! in_array(strtolower($status), ['settlement', 'paid', 'success'], true)) {

@@ -40,6 +40,18 @@ class OrderAndWebhookTest extends TestCase
         return hash_hmac('sha256', $msg, 'test-whsec');
     }
 
+    private function signV2(
+        string $orderId,
+        string $amount,
+        string $status,
+        int $timestamp,
+        string $nonce
+    ): string {
+        $msg = "{$orderId}|{$amount}|{$status}|{$timestamp}|{$nonce}";
+
+        return hash_hmac('sha256', $msg, 'test-whsec');
+    }
+
     private function createOrder(string $ip, ?string $device = null, string $package = 'monthly'): array
     {
         return $this->withHeaders(['X-Api-Key' => 'test-api-key', 'X-Forwarded-For' => $ip])
@@ -393,5 +405,86 @@ class OrderAndWebhookTest extends TestCase
         $reRedeemed = License::query()->find($reservedKey);
         $this->assertSame(30, $reRedeemed->days);
         $this->assertNotNull($reRedeemed->expires_at);
+    }
+
+    public function test_webhook_v2_signs_status_and_blocks_replay_and_optional_enforcement(): void
+    {
+        $device = str_repeat('a', 16);
+        $order = $this->createOrder('10.9.11.1', $device, 'monthly');
+        $nowTs = CarbonImmutable::now('UTC')->timestamp;
+        $nonce = 'nonce_valid_123456';
+
+        // Tampered status relative to signed status is rejected
+        $this->withHeaders(['X-Forwarded-For' => '10.9.11.2'])
+            ->postJson('/premium/webhook', [
+                'order_id' => $order['order_id'],
+                'gross_amount' => $order['gross_amount'],
+                'status' => 'settlement',
+                'timestamp' => $nowTs,
+                'nonce' => $nonce,
+                'signature' => $this->signV2($order['order_id'], $order['gross_amount'], 'pending', $nowTs, $nonce),
+            ])
+            ->assertStatus(403);
+
+        // Missing timestamp with nonce (v2) is rejected
+        $this->withHeaders(['X-Forwarded-For' => '10.9.11.3'])
+            ->postJson('/premium/webhook', [
+                'order_id' => $order['order_id'],
+                'gross_amount' => $order['gross_amount'],
+                'status' => 'settlement',
+                'nonce' => $nonce,
+                'signature' => $this->signV2($order['order_id'], $order['gross_amount'], 'settlement', $nowTs, $nonce),
+            ])
+            ->assertStatus(403);
+
+        // Valid v2 webhook activates order
+        $this->withHeaders(['X-Forwarded-For' => '10.9.11.4'])
+            ->postJson('/premium/webhook', [
+                'order_id' => $order['order_id'],
+                'gross_amount' => $order['gross_amount'],
+                'status' => 'settlement',
+                'timestamp' => $nowTs,
+                'nonce' => $nonce,
+                'signature' => $this->signV2($order['order_id'], $order['gross_amount'], 'settlement', $nowTs, $nonce),
+            ])
+            ->assertOk()
+            ->assertJson(['status' => 'ok', 'paid' => true]);
+
+        // Replaying exact same nonce is blocked with 409
+        $this->withHeaders(['X-Forwarded-For' => '10.9.11.5'])
+            ->postJson('/premium/webhook', [
+                'order_id' => $order['order_id'],
+                'gross_amount' => $order['gross_amount'],
+                'status' => 'settlement',
+                'timestamp' => $nowTs,
+                'nonce' => $nonce,
+                'signature' => $this->signV2($order['order_id'], $order['gross_amount'], 'settlement', $nowTs, $nonce),
+            ])
+            ->assertStatus(409);
+
+        // Optional strict v2 enforcement blocks legacy v1 while accepting v2
+        $secondOrder = $this->createOrder('10.9.11.6', $device, 'yearly');
+        config(['elsaver.webhook_require_v2' => true]);
+
+        $this->withHeaders(['X-Forwarded-For' => '10.9.11.7'])
+            ->postJson('/premium/webhook', [
+                'order_id' => $secondOrder['order_id'],
+                'gross_amount' => $secondOrder['gross_amount'],
+                'timestamp' => $nowTs,
+                'signature' => $this->sign($secondOrder['order_id'], $secondOrder['gross_amount'], $nowTs),
+            ])
+            ->assertStatus(403);
+
+        $nonce2 = 'nonce_valid_789012';
+        $this->withHeaders(['X-Forwarded-For' => '10.9.11.8'])
+            ->postJson('/premium/webhook', [
+                'gross_amount' => $secondOrder['gross_amount'],
+                'status' => 'settlement',
+                'timestamp' => $nowTs,
+                'nonce' => $nonce2,
+                'signature' => $this->signV2('', $secondOrder['gross_amount'], 'settlement', $nowTs, $nonce2),
+            ])
+            ->assertOk()
+            ->assertJson(['status' => 'ok', 'paid' => true, 'order_id' => $secondOrder['order_id']]);
     }
 }

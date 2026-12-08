@@ -5,12 +5,20 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /** Shared webhook logic used by both the listener service and the test UI. */
 object RelayCore {
+    private val secureRandom = SecureRandom()
+
+    private fun generateNonce(): String {
+        val bytes = ByteArray(16)
+        secureRandom.nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
 
     fun log(context: Context, line: String) {
         val prefs = context.getSharedPreferences("relay", Context.MODE_PRIVATE)
@@ -38,12 +46,15 @@ object RelayCore {
             return -1 to "WEBHOOK_SECRET belum diisi di build"
         }
         val ts = System.currentTimeMillis() / 1000
-        // Server contract: HMAC-SHA256 over "order_id|gross_amount|timestamp".
-        val msg = "|$amount|$ts"
+        val status = "settlement"
+        val nonce = generateNonce()
+        // Server contract (v2): HMAC-SHA256 over "order_id|gross_amount|status|timestamp|nonce".
+        val msg = "|$amount|$status|$ts|$nonce"
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(secret.toByteArray(), "HmacSHA256"))
         val sig = mac.doFinal(msg.toByteArray()).joinToString("") { "%02x".format(it) }
-        val body = """{"gross_amount":"$amount","timestamp":$ts,"signature":"$sig"}"""
+        val body =
+            """{"gross_amount":"$amount","status":"$status","timestamp":$ts,"nonce":"$nonce","signature":"$sig"}"""
         val result = try {
             val conn = URL(BuildConfig.WEBHOOK_URL).openConnection() as HttpURLConnection
             conn.requestMethod = "POST"

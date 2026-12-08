@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'package:el_saver/src/config/routes_manager.dart';
 import 'package:el_saver/src/core/services/app_open_ad_service.dart';
 import 'package:el_saver/src/core/services/app_readiness.dart';
+import 'package:el_saver/src/core/services/share_intent_service.dart';
 import 'package:el_saver/src/features/social_videos_downloader/presentation/screens/downloads_screen.dart';
 import 'package:el_saver/src/features/social_videos_downloader/presentation/screens/downloader_screen.dart';
 import 'package:el_saver/src/features/whatsapp_status/presentation/screens/whatsapp_status_screen.dart';
@@ -24,6 +27,7 @@ class MainShellScreen extends StatefulWidget {
 class _MainShellScreenState extends State<MainShellScreen> {
   late int _current = widget.initialTab;
   DateTime? _lastBackPressTime;
+  StreamSubscription<String>? _shareSub;
 
   static final List<Widget> _pages = [
     // Home downloader tab (shell owns the bottom nav).
@@ -37,6 +41,12 @@ class _MainShellScreenState extends State<MainShellScreen> {
   @override
   void initState() {
     super.initState();
+    ShareIntentService.instance.initialize();
+    _shareSub = ShareIntentService.instance.sharedUrls.listen((_) {
+      if (mounted && _current != 0) {
+        setState(() => _current = 0);
+      }
+    });
     // Main shell on screen = all startup flows (splash, onboarding,
     // permission setup) have settled. Opens the gate for startup popups
     // (FCM / local notification permission prompts, nudges, promos) and
@@ -45,6 +55,12 @@ class _MainShellScreenState extends State<MainShellScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       AppOpenAdService.instance.maybeShowOnLaunch();
     });
+  }
+
+  @override
+  void dispose() {
+    _shareSub?.cancel();
+    super.dispose();
   }
 
   void _onPopInvokedWithResult(bool didPop, dynamic result) {

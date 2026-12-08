@@ -2,10 +2,12 @@ package com.ekalliptus.saver
 
 import android.app.PictureInPictureParams
 import android.content.ContentValues
+import android.content.Intent
 import android.content.res.Configuration
 import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Rational
@@ -16,13 +18,44 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.security.MessageDigest
 
 class MainActivity: FlutterActivity() {
     private val CHANNEL = "pip_service"
     private val MEDIA_STORE_CHANNEL = "media_store"
     private val THUMBNAIL_CHANNEL = "video_thumbnail"
     private val DEVICE_ID_CHANNEL = "device_id"
+    private val SHARE_INTENT_CHANNEL = "share_intent"
     private var methodChannel: MethodChannel? = null
+    private var shareChannel: MethodChannel? = null
+    private var pendingSharedText: String? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) {
+            pendingSharedText = extractSharedText(intent)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val sharedText = extractSharedText(intent) ?: return
+        val channel = shareChannel
+        if (channel != null) {
+            pendingSharedText = null
+            channel.invokeMethod("onSharedText", sharedText)
+        } else {
+            pendingSharedText = sharedText
+        }
+    }
+
+    private fun extractSharedText(intent: Intent?): String? {
+        if (intent?.action != Intent.ACTION_SEND) return null
+        val type = intent.type ?: return null
+        if (!type.startsWith("text/")) return null
+        return intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()?.takeIf { it.isNotEmpty() }
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -128,10 +161,56 @@ class MainActivity: FlutterActivity() {
                 result.error("SAVE_AUDIO_FAILED", e.message ?: "Unable to save audio.", null)
             }
         }
+
+        shareChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            SHARE_INTENT_CHANNEL
+        )
+        shareChannel?.setMethodCallHandler { call, result ->
+            if (call.method == "getInitialSharedText") {
+                val initial = pendingSharedText
+                pendingSharedText = null
+                result.success(initial)
+            } else {
+                result.notImplemented()
+            }
+        }
     }
 
-    // Extracts a poster frame and writes it as PNG into the app cache dir.
+    private fun thumbnailCacheKey(videoPath: String, lastModified: Long, maxWidth: Int, quality: Int): String {
+        val raw = "$videoPath|$lastModified|$maxWidth|$quality"
+        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        return digest.take(12).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun pruneThumbnailCache(cacheDir: File, maxFiles: Int = 80) {
+        val files = cacheDir.listFiles { file ->
+            file.isFile && file.name.endsWith(".png")
+        } ?: return
+        if (files.size <= maxFiles) return
+        files.sortBy { it.lastModified() }
+        val excess = files.size - maxFiles
+        for (i in 0 until excess) {
+            files[i].delete()
+        }
+    }
+
+    // Extracts a poster frame and writes it as PNG into a bounded cache dir.
     private fun generateThumbnail(videoPath: String, maxWidth: Int, quality: Int): String {
+        val videoFile = File(videoPath)
+        val cacheDir = cacheDir.resolve("video_thumbnails").apply { mkdirs() }
+        val cacheKey = thumbnailCacheKey(
+            videoPath,
+            videoFile.lastModified(),
+            maxWidth,
+            quality.coerceIn(0, 100)
+        )
+        val target = File(cacheDir, "thumb_$cacheKey.png")
+        if (target.isFile && target.length() > 0L) {
+            target.setLastModified(System.currentTimeMillis())
+            return target.absolutePath
+        }
+
         val retriever = MediaMetadataRetriever()
         try {
             retriever.setDataSource(videoPath)
@@ -140,24 +219,42 @@ class MainActivity: FlutterActivity() {
                 MediaMetadataRetriever.OPTION_CLOSEST_SYNC
             ) ?: throw IllegalStateException("No frame could be extracted.")
 
-            if (maxWidth in 1 until bitmap.width) {
-                val scaledHeight = bitmap.height * maxWidth / bitmap.width
-                bitmap = android.graphics.Bitmap.createScaledBitmap(
-                    bitmap, maxWidth, scaledHeight, true
-                )
-            }
+            try {
+                if (maxWidth in 1 until bitmap.width) {
+                    val scaledHeight = bitmap.height * maxWidth / bitmap.width
+                    val scaled = android.graphics.Bitmap.createScaledBitmap(
+                        bitmap, maxWidth, scaledHeight, true
+                    )
+                    if (scaled !== bitmap) {
+                        bitmap.recycle()
+                        bitmap = scaled
+                    }
+                }
 
-            val cacheDir = cacheDir.resolve("video_thumbnails").apply { mkdirs() }
-            val target = File.createTempFile("thumb_", ".png", cacheDir)
-            target.outputStream().use { out ->
-                @Suppress("DEPRECATION")
-                bitmap.compress(
-                    android.graphics.Bitmap.CompressFormat.PNG,
-                    quality.coerceIn(0, 100),
-                    out
-                )
+                val temp = File.createTempFile("tmp_", ".png", cacheDir)
+                try {
+                    temp.outputStream().use { out ->
+                        @Suppress("DEPRECATION")
+                        bitmap.compress(
+                            android.graphics.Bitmap.CompressFormat.PNG,
+                            quality.coerceIn(0, 100),
+                            out
+                        )
+                    }
+                    if (!temp.renameTo(target)) {
+                        temp.copyTo(target, overwrite = true)
+                        temp.delete()
+                    }
+                } catch (e: Exception) {
+                    temp.delete()
+                    throw e
+                }
+            } finally {
+                if (!bitmap.isRecycled) {
+                    bitmap.recycle()
+                }
             }
-            bitmap.recycle()
+            pruneThumbnailCache(cacheDir)
             return target.absolutePath
         } finally {
             retriever.release()

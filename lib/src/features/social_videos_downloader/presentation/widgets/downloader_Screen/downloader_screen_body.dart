@@ -13,6 +13,7 @@ import 'package:el_saver/src/core/media_query.dart';
 import 'package:el_saver/src/core/services/app_readiness.dart';
 import 'package:el_saver/src/core/services/interstitial_ad_service.dart';
 import 'package:el_saver/src/core/services/premium_service.dart';
+import 'package:el_saver/src/core/services/share_intent_service.dart';
 import 'package:el_saver/src/core/widgets/premium_dialog.dart';
 import 'package:el_saver/src/features/social_videos_downloader/presentation/widgets/downloader_Screen/downloader_screen_supported_platforms.dart';
 import 'package:el_saver/src/features/social_videos_downloader/presentation/widgets/downloader_Screen/language_switcher.dart';
@@ -26,6 +27,7 @@ import '../../../../../core/utils/app_strings.dart';
 import '../../../../../core/providers/language_provider.dart';
 import '../../../domain/entities/download_item.dart';
 import '../../bloc/downloader_bloc/downloader_bloc.dart';
+import 'bottom_sheet/downloader_bottom_sheet.dart';
 import 'downloader_screen_input_field.dart';
 import 'appbar_downloader.dart';
 
@@ -42,6 +44,7 @@ class _DownloaderScreenBodyState extends State<DownloaderScreenBody> {
   BannerAd? _bannerAd;
   Timer? _bannerRetryTimer;
   int _bannerAttempts = 0;
+  StreamSubscription<String>? _shareSub;
 
   /// Backoff between banner retries: AdMob's first requests often no-fill
   /// (new unit / cold network), and without a retry the banner never showed
@@ -63,6 +66,23 @@ class _DownloaderScreenBodyState extends State<DownloaderScreenBody> {
     // A: right after an interstitial closes = peak-annoyance moment. Show
     // the premium pitch sheet (throttled; skips premium & failed opens).
     InterstitialAdService.instance.onAdWatched = _showPremiumPitch;
+    ShareIntentService.instance.initialize();
+    _shareSub = ShareIntentService.instance.sharedUrls.listen(_handleSharedUrl);
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      final initialUrl = await ShareIntentService.instance.consumeInitialUrl();
+      if (initialUrl != null) {
+        _handleSharedUrl(initialUrl);
+      }
+    });
+  }
+
+  void _handleSharedUrl(String url) {
+    if (!mounted || url.isEmpty) return;
+    videoLinkController.text = url;
+    final bloc = context.read<DownloaderBloc>();
+    if (bloc.state is DownloaderGetVideoLoading) return;
+    bloc.add(DownloaderGetVideo(url));
+    openDownloadSheet(context);
   }
 
   void _onPremiumChanged() {
@@ -232,6 +252,7 @@ class _DownloaderScreenBodyState extends State<DownloaderScreenBody> {
 
   @override
   void dispose() {
+    _shareSub?.cancel();
     sl<PremiumService>().removeListener(_onPremiumChanged);
     _bannerRetryTimer?.cancel();
     _bannerAd?.dispose();
