@@ -19,7 +19,17 @@ class OrderAndWebhookTest extends TestCase
     {
         parent::setUp();
         $qris = new QrisService();
-        $this->staticQris = $qris->tlvBuild([['00', '01'], ['01', '11'], ['53', '360'], ['58', 'ID']]);
+        $withoutCrc = $qris->tlvBuild([
+            ['00', '01'],
+            ['01', '11'],
+            ['26', $qris->tlvBuild([['00', 'ID.CO.QRIS.WWW'], ['01', '936009990000000001']])],
+            ['52', '8999'],
+            ['53', '360'],
+            ['58', 'ID'],
+            ['59', 'Test Merchant'],
+            ['60', 'Jakarta'],
+        ]).'6304';
+        $this->staticQris = $withoutCrc.$qris->crc16($withoutCrc);
         config(['elsaver.static_qris' => $this->staticQris]);
     }
 
@@ -52,6 +62,12 @@ class OrderAndWebhookTest extends TestCase
     {
         config(['elsaver.static_qris' => '']);
         $this->withHeaders(['X-Api-Key' => 'test-api-key', 'X-Forwarded-For' => '10.9.3.1'])
+            ->postJson('/premium/order', ['device_id' => str_repeat('a', 16), 'package_id' => 'monthly'])
+            ->assertStatus(503);
+
+        // Corrupt CRC / structurally invalid static QRIS must also fail fast with 503
+        config(['elsaver.static_qris' => substr($this->staticQris, 0, -4).'0000']);
+        $this->withHeaders(['X-Api-Key' => 'test-api-key', 'X-Forwarded-For' => '10.9.3.21'])
             ->postJson('/premium/order', ['device_id' => str_repeat('a', 16), 'package_id' => 'monthly'])
             ->assertStatus(503);
     }
@@ -319,5 +335,51 @@ class OrderAndWebhookTest extends TestCase
             }
         }
         $this->assertCount(6, array_unique($amounts));
+    }
+
+    public function test_unpaid_order_license_cannot_be_redeemed_and_paid_license_preserves_days_on_revoke(): void
+    {
+        $device = str_repeat('a', 16);
+        $order = $this->createOrder('10.9.10.1', $device, 'monthly');
+        $storedOrder = Order::query()->find($order['order_id']);
+        $reservedKey = $storedOrder->license_key;
+
+        // Reserved unpaid license cannot be manually redeemed
+        $this->withHeaders(['X-Api-Key' => 'test-api-key', 'X-Forwarded-For' => '10.9.10.2'])
+            ->postJson('/premium/redeem', [
+                'key' => $reservedKey,
+                'device_id' => $device,
+            ])
+            ->assertStatus(403);
+
+        // Confirm via webhook -> days preserved as 30
+        $this->withHeaders(['X-Forwarded-For' => '10.9.10.3'])
+            ->postJson('/premium/webhook', [
+                'order_id' => $order['order_id'],
+                'gross_amount' => $order['gross_amount'],
+                'signature' => $this->sign($order['order_id'], $order['gross_amount']),
+            ])
+            ->assertOk();
+
+        $paidLicense = License::query()->find($reservedKey);
+        $this->assertSame(30, $paidLicense->days);
+
+        // Admin revoke unbinds, then re-redeem on another device still sets 30-day expiry (NOT lifetime)
+        $this->postJson('/premium/admin/license/revoke', [
+            'admin_key' => 'test-admin-key',
+            'key' => $reservedKey,
+        ])->assertOk();
+
+        $otherDevice = str_repeat('b', 16);
+        $this->withHeaders(['X-Api-Key' => 'test-api-key', 'X-Forwarded-For' => '10.9.10.4'])
+            ->postJson('/premium/redeem', [
+                'key' => $reservedKey,
+                'device_id' => $otherDevice,
+            ])
+            ->assertOk();
+
+        $reRedeemed = License::query()->find($reservedKey);
+        $this->assertSame(30, $reRedeemed->days);
+        $this->assertNotNull($reRedeemed->expires_at);
     }
 }

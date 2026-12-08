@@ -62,11 +62,25 @@ class LicenseService
                 throw new ApiException(404, 'Kunci tidak dikenal');
             }
 
+            if ($entry->source === 'order' && $entry->device_id === null) {
+                $hasPendingOrder = Order::query()
+                    ->where('license_key', $entry->license_key)
+                    ->where('status', 'pending')
+                    ->exists();
+                if ($hasPendingOrder) {
+                    throw new ApiException(403, 'Lisensi belum aktif karena pembayaran belum selesai');
+                }
+            }
+
             if ($entry->device_id && $entry->device_id !== $deviceId && $entry->device_id !== $legacyId) {
                 throw new ApiException(409, 'Kunci sudah dipakai di perangkat lain');
             }
 
             $now = CarbonImmutable::now('UTC');
+            if ($entry->expires_at !== null && $entry->expires_at->lessThanOrEqualTo($now)) {
+                throw new ApiException(410, 'Kunci lisensi sudah kedaluwarsa');
+            }
+
             $entry->device_id = $deviceId;
             if ($entry->redeemed_at === null) {
                 $entry->redeemed_at = $now;
@@ -183,6 +197,7 @@ class LicenseService
             $entry = License::query()->create([
                 'license_key' => $this->generateUniqueKey(),
                 'device_id' => $order->device_id,
+                'days' => $pkg->days,
                 'source' => 'order',
             ]);
             $order->license_key = $entry->license_key;
@@ -190,6 +205,7 @@ class LicenseService
 
         $now = CarbonImmutable::now('UTC');
         $entry->device_id = $order->device_id;
+        $entry->days = $pkg->days;
         $entry->redeemed_at = $now;
         $entry->expires_at = $pkg->days ? $now->startOfSecond()->addDays((int) $pkg->days) : null;
         $entry->save();

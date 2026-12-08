@@ -18,8 +18,18 @@ class AdminDashboardTest extends TestCase
     {
         parent::setUp();
         $qris = new QrisService();
+        $withoutCrc = $qris->tlvBuild([
+            ['00', '01'],
+            ['01', '11'],
+            ['26', $qris->tlvBuild([['00', 'ID.CO.QRIS.WWW'], ['01', '936009990000000001']])],
+            ['52', '8999'],
+            ['53', '360'],
+            ['58', 'ID'],
+            ['59', 'Test Merchant'],
+            ['60', 'Jakarta'],
+        ]).'6304';
         config([
-            'elsaver.static_qris' => $qris->tlvBuild([['00', '01'], ['01', '11'], ['53', '360'], ['58', 'ID']]),
+            'elsaver.static_qris' => $withoutCrc.$qris->crc16($withoutCrc),
         ]);
     }
 

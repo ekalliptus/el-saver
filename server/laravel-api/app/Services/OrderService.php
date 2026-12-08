@@ -65,9 +65,14 @@ class OrderService
             throw new ApiException(400, 'Paket tidak dikenal');
         }
 
-        $staticQris = (string) config('elsaver.static_qris', '');
-        if (trim($staticQris) === '') {
+        $staticQris = trim((string) config('elsaver.static_qris', ''));
+        if ($staticQris === '') {
             throw new ApiException(503, 'QRIS belum dikonfigurasi');
+        }
+
+        $validation = $this->qris->validateQris($staticQris);
+        if (! $validation['valid']) {
+            throw new ApiException(503, 'QRIS belum dikonfigurasi dengan benar');
         }
 
         try {
@@ -108,18 +113,22 @@ class OrderService
                 $collision = Order::query()->where('order_id', $candidateId)->exists()
                     || Order::query()
                         ->where('status', 'pending')
-                        ->where('package_id', $pkg->id)
                         ->where('gross_amount', $candidateAmount)
                         ->where('created_at', '>', $freshCutoff)
                         ->exists();
                 $attempts++;
-            } while ($collision && $attempts < 10);
+            } while ($collision && $attempts < 40);
+
+            if ($collision) {
+                throw new ApiException(503, 'Antrean pembayaran sedang penuh, coba lagi beberapa saat');
+            }
 
             $licenseKey = $this->licenses->generateUniqueKey();
             License::query()->create([
                 'license_key' => $licenseKey,
                 'device_id' => null,
                 'redeemed_at' => null,
+                'days' => $pkg->days,
                 'source' => 'order',
             ]);
 
@@ -158,11 +167,12 @@ class OrderService
             throw new ApiException(404, 'Order tidak ditemukan');
         }
 
-        $staticQris = (string) config('elsaver.static_qris', '');
+        $staticQris = trim((string) config('elsaver.static_qris', ''));
+        $gross = trim((string) ($order->gross_amount ?? ''));
         $qrisPayload = '';
-        if (trim($staticQris) !== '') {
+        if ($staticQris !== '' && $gross !== '') {
             try {
-                $qrisPayload = $this->qris->toDynamic($staticQris, (string) ($order->gross_amount ?? ''));
+                $qrisPayload = $this->qris->toDynamic($staticQris, $gross);
             } catch (InvalidArgumentException) {
                 $qrisPayload = '';
             }

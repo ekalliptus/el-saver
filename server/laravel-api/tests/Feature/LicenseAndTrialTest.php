@@ -191,4 +191,21 @@ class LicenseAndTrialTest extends TestCase
             ])
             ->assertStatus(409);
     }
+
+    public function test_redeem_rejects_expired_license(): void
+    {
+        $key = 'ELS-EXP1-0000-0001';
+        $device = str_repeat('e', 16);
+        License::query()->create([
+            'license_key' => $key,
+            'device_id' => $device,
+            'days' => 30,
+            'redeemed_at' => CarbonImmutable::now('UTC')->subDays(40),
+            'expires_at' => CarbonImmutable::now('UTC')->subDays(10),
+        ]);
+
+        $this->withHeaders($this->apiHeaders('10.9.6.5'))
+            ->postJson('/premium/redeem', ['key' => $key, 'device_id' => $device])
+            ->assertStatus(410);
+    }
 }
