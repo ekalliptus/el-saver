@@ -60,7 +60,7 @@ class CookieSyncService
         return $pairs;
     }
 
-    public function atomicWrite(string $path, string $contents): void
+    public function atomicWrite(string $path, string $contents, int $mode = 0600): void
     {
         $dir = dirname($path);
         if (! is_dir($dir)) {
@@ -68,9 +68,9 @@ class CookieSyncService
         }
         $tmp = sprintf('%s.%d.%s.tmp', $path, getmypid(), bin2hex(random_bytes(4)));
         file_put_contents($tmp, $contents);
-        @chmod($tmp, 0600);
+        @chmod($tmp, $mode);
         rename($tmp, $path);
-        @chmod($path, 0600);
+        @chmod($path, $mode);
     }
 
     public function writeNetscape(string $platform, string $cookieStr): void
@@ -115,7 +115,7 @@ class CookieSyncService
             $payload === [] ? (object) [] : $payload,
             JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES
         );
-        $this->atomicWrite((string) config('elsaver.cookie_path'), $json."\n");
+        $this->atomicWrite((string) config('elsaver.cookie_path'), $json."\n", 0644);
     }
 
     public function setCookies(string $platform, string $cookies): array

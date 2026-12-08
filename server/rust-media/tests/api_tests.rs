@@ -28,7 +28,8 @@ use el_saver_media::security::{
     extract_client_ip, sweep_expired_downloads, validate_source_url, DnsResolver, RateLimiter,
 };
 use el_saver_media::threads::{
-    extract_threads, parse_threads_html, validate_threads_url, HttpThreadsFetcher, ThreadsFetcher,
+    extract_threads, extract_threads_shortcode, parse_threads_html, parse_threads_html_for_code,
+    validate_threads_url, HttpThreadsFetcher, ThreadsFetcher,
 };
 use el_saver_media::ytdlp::{YtdlpOutput, YtdlpRunner};
 
@@ -365,18 +366,28 @@ fn cookie_routing_uses_hostname_not_substring() {
 }
 
 #[test]
-fn cookie_args_select_existing_platform_file() {
+fn cookie_args_select_existing_valid_netscape_file_and_ignore_empty() {
     let tmp = TempDir::new().unwrap();
-    let cookie_file = tmp.path().join("tiktok.txt");
-    std::fs::write(&cookie_file, "cookies").unwrap();
+    let valid_cookie = tmp.path().join("tiktok.txt");
+    std::fs::write(
+        &valid_cookie,
+        "# Netscape HTTP Cookie File\n.tiktok.com\tTRUE\t/\tTRUE\t1893456000\tsessionid\tabc\n",
+    )
+    .unwrap();
+    let empty_cookie = tmp.path().join("instagram.txt");
+    std::fs::write(&empty_cookie, "").unwrap();
+    let header_only_cookie = tmp.path().join("facebook.txt");
+    std::fs::write(&header_only_cookie, "# Netscape HTTP Cookie File\n").unwrap();
 
     assert_eq!(
         cookie_args("https://tiktok.com/@u/video/1", tmp.path()),
         vec![
             "--cookies".to_string(),
-            cookie_file.to_string_lossy().into_owned()
+            valid_cookie.to_string_lossy().into_owned()
         ]
     );
+    assert!(cookie_args("https://instagram.com/reel/abc", tmp.path()).is_empty());
+    assert!(cookie_args("https://facebook.com/reel/abc", tmp.path()).is_empty());
     assert!(cookie_args("https://youtube.com/watch?v=1", tmp.path()).is_empty());
 }
 
@@ -616,9 +627,18 @@ async fn validates_public_threads_hosts_at_url_boundary() {
         "https://threads.net/@u/post/abc",
         "https://www.threads.com/@u/post/abc",
         "https://threads.net/@u/t/abc",
+        "https://www.threads.com/t/abc",
     ] {
         validate_threads_url(ok_url, &dns).await.unwrap();
     }
+    assert_eq!(
+        extract_threads_shortcode("https://www.threads.com/t/Dgps-VkkfXs").as_deref(),
+        Some("Dgps-VkkfXs")
+    );
+    assert_eq!(
+        extract_threads_shortcode("https://threads.net/@zuck/post/Dgps-VkkfXs").as_deref(),
+        Some("Dgps-VkkfXs")
+    );
 
     for bad_url in [
         "http://threads.net/@u/post/abc",
@@ -705,6 +725,61 @@ fn parses_open_graph_and_hydration_media_offline() {
             ("https://cdn.example/alternate.jpg", "image"),
         ]
     );
+}
+
+#[test]
+fn targets_specific_threads_post_node_and_picks_highest_resolution_video_and_carousel() {
+    let payload = json!({
+        "posts": [
+            {
+                "code": "OTHER_REPLY",
+                "image_versions2": {
+                    "candidates": [{"url": "https://cdn.example/unrelated-reply.jpg", "width": 1000, "height": 1000}]
+                }
+            },
+            {
+                "code": "TARGET123",
+                "caption": {"text": "Post caption"},
+                "video_versions": [
+                    {"url": "https://cdn.example/low.mp4", "width": 360, "height": 640},
+                    {"url": "https://cdn.example/hd.mp4", "width": 720, "height": 1280}
+                ],
+                "image_versions2": {
+                    "candidates": [{"url": "https://cdn.example/cover.jpg", "width": 720, "height": 1280}]
+                }
+            },
+            {
+                "code": "CAROUSEL456",
+                "carousel_media": [
+                    {
+                        "video_versions": [{"url": "https://cdn.example/slide1.mp4", "width": 720, "height": 720}]
+                    },
+                    {
+                        "image_versions2": {
+                            "candidates": [
+                                {"url": "https://cdn.example/slide2-sm.jpg", "width": 320, "height": 320},
+                                {"url": "https://cdn.example/slide2-lg.jpg", "width": 1080, "height": 1080}
+                            ]
+                        }
+                    }
+                ]
+            }
+        ]
+    });
+    let html = format!(r#"<script type="application/json">{payload}</script>"#);
+
+    let single = parse_threads_html_for_code(&html, Some("TARGET123"));
+    assert_eq!(single.media.len(), 1);
+    assert_eq!(single.media[0].url, "https://cdn.example/hd.mp4");
+    assert_eq!(single.media[0].media_kind, "video");
+    assert_eq!(single.description, "Post caption");
+
+    let carousel = parse_threads_html_for_code(&html, Some("CAROUSEL456"));
+    assert_eq!(carousel.media.len(), 2);
+    assert_eq!(carousel.media[0].url, "https://cdn.example/slide1.mp4");
+    assert_eq!(carousel.media[0].media_kind, "video");
+    assert_eq!(carousel.media[1].url, "https://cdn.example/slide2-lg.jpg");
+    assert_eq!(carousel.media[1].media_kind, "image");
 }
 
 #[tokio::test]

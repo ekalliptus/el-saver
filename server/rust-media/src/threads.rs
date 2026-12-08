@@ -57,8 +57,10 @@ pub async fn validate_threads_url(raw_url: &str, dns: &dyn DnsResolver) -> Resul
         .map(|h| h.to_lowercase())
         .unwrap_or_default();
     let parts: Vec<&str> = parsed.path().split('/').filter(|p| !p.is_empty()).collect();
-    let is_post =
-        parts.len() >= 3 && parts[0].starts_with('@') && matches!(parts[1], "post" | "t");
+    let is_post = (parts.len() >= 3
+        && parts[0].starts_with('@')
+        && matches!(parts[1], "post" | "t"))
+        || (parts.len() >= 2 && parts[0] == "t");
 
     if parsed.scheme() != "https"
         || !THREADS_HOSTS.contains(&host.as_str())
@@ -70,6 +72,18 @@ pub async fn validate_threads_url(raw_url: &str, dns: &dyn DnsResolver) -> Resul
         return Err(INVALID_THREADS_URL_MSG.to_string());
     }
     Ok(parsed)
+}
+
+pub fn extract_threads_shortcode(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url).ok()?;
+    let parts: Vec<&str> = parsed.path().split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 3 && parts[0].starts_with('@') && matches!(parts[1], "post" | "t") {
+        return Some(parts[2].to_string());
+    }
+    if parts.len() >= 2 && parts[0] == "t" {
+        return Some(parts[1].to_string());
+    }
+    None
 }
 
 fn safe_media_url(raw: &str) -> Option<String> {
@@ -125,7 +139,115 @@ fn collect_hydration_media(
     }
 }
 
+fn pick_best_version_url(arr: &[Value]) -> Option<String> {
+    let mut best: Option<(u64, String)> = None;
+    for entry in arr {
+        let Some(raw) = entry.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(clean) = safe_media_url(raw) else {
+            continue;
+        };
+        let w = entry.get("width").and_then(Value::as_u64).unwrap_or(0);
+        let h = entry.get("height").and_then(Value::as_u64).unwrap_or(0);
+        let area = w.saturating_mul(h);
+        if best.as_ref().map(|(prev, _)| area > *prev).unwrap_or(true) {
+            best = Some((area, clean));
+        }
+    }
+    best.map(|(_, url)| url)
+}
+
+fn find_threads_post_node<'a>(
+    value: &'a Value,
+    target_code: &str,
+) -> Option<&'a serde_json::Map<String, Value>> {
+    match value {
+        Value::Object(map) => {
+            if map.get("code").and_then(Value::as_str) == Some(target_code)
+                && (map.contains_key("video_versions")
+                    || map.contains_key("image_versions2")
+                    || map.contains_key("carousel_media"))
+            {
+                return Some(map);
+            }
+            for child in map.values() {
+                if let Some(found) = find_threads_post_node(child, target_code) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                if let Some(found) = find_threads_post_node(child, target_code) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_target_post_media(
+    node: &serde_json::Map<String, Value>,
+) -> (Vec<(String, &'static str)>, Option<String>) {
+    let mut out = Vec::new();
+    let caption = node
+        .get("caption")
+        .and_then(|c| c.get("text"))
+        .and_then(Value::as_str)
+        .map(|s| s.to_string());
+
+    if let Some(carousel) = node.get("carousel_media").and_then(Value::as_array) {
+        if !carousel.is_empty() {
+            for item in carousel {
+                if let Some(v_url) = item
+                    .get("video_versions")
+                    .and_then(Value::as_array)
+                    .and_then(|a| pick_best_version_url(a))
+                {
+                    out.push((v_url, "video"));
+                } else if let Some(i_url) = item
+                    .get("image_versions2")
+                    .and_then(|iv| iv.get("candidates"))
+                    .and_then(Value::as_array)
+                    .and_then(|a| pick_best_version_url(a))
+                {
+                    out.push((i_url, "image"));
+                }
+            }
+            return (out, caption);
+        }
+    }
+
+    if let Some(v_url) = node
+        .get("video_versions")
+        .and_then(Value::as_array)
+        .and_then(|a| pick_best_version_url(a))
+    {
+        out.push((v_url, "video"));
+        return (out, caption);
+    }
+
+    if let Some(i_url) = node
+        .get("image_versions2")
+        .and_then(|iv| iv.get("candidates"))
+        .and_then(Value::as_array)
+        .and_then(|a| pick_best_version_url(a))
+    {
+        out.push((i_url, "image"));
+    }
+
+    (out, caption)
+}
+
 pub fn parse_threads_html(document: &str) -> ThreadsPost {
+    parse_threads_html_for_code(document, None)
+}
+
+pub fn parse_threads_html_for_code(document: &str, target_code: Option<&str>) -> ThreadsPost {
     let html = Html::parse_document(document);
     let meta_sel = Selector::parse("meta").expect("valid meta selector");
     let script_sel = Selector::parse("script").expect("valid script selector");
@@ -145,26 +267,45 @@ pub fn parse_threads_html(document: &str) -> ThreadsPost {
         }
     }
 
-    let mut candidates: Vec<(Option<&str>, &'static str)> = Vec::new();
-    let og_video = meta.get("og:video").map(|s| s.as_str());
-    let og_image = meta.get("og:image").map(|s| s.as_str());
-    candidates.push((og_video, "video"));
-    candidates.push((og_image, "image"));
-
-    let mut owned_candidates: Vec<(String, &'static str)> = Vec::new();
-    for (maybe_url, kind) in candidates {
-        if let Some(u) = maybe_url {
-            owned_candidates.push((u.to_string(), kind));
-        }
-    }
-
+    let mut json_scripts: Vec<Value> = Vec::new();
     for el in html.select(&script_sel) {
         let script_type = el.value().attr("type").unwrap_or("").to_lowercase();
         if script_type == "application/json" || script_type == "application/ld+json" {
             let body: String = el.text().collect();
             if let Ok(parsed_json) = serde_json::from_str::<Value>(&body) {
-                collect_hydration_media(&parsed_json, "", None, &mut owned_candidates);
+                json_scripts.push(parsed_json);
             }
+        }
+    }
+
+    let mut target_caption: Option<String> = None;
+    let mut owned_candidates: Vec<(String, &'static str)> = Vec::new();
+    if let Some(code) = target_code {
+        for parsed_json in &json_scripts {
+            if let Some(node) = find_threads_post_node(parsed_json, code) {
+                let (media, caption) = extract_target_post_media(node);
+                if target_caption.is_none() {
+                    target_caption = caption;
+                }
+                if !media.is_empty() {
+                    owned_candidates = media;
+                    break;
+                }
+            }
+        }
+    }
+
+    if owned_candidates.is_empty() {
+        let og_video = meta.get("og:video").map(|s| s.as_str());
+        let og_image = meta.get("og:image").map(|s| s.as_str());
+        if let Some(u) = og_video {
+            owned_candidates.push((u.to_string(), "video"));
+        }
+        if let Some(u) = og_image {
+            owned_candidates.push((u.to_string(), "image"));
+        }
+        for parsed_json in &json_scripts {
+            collect_hydration_media(parsed_json, "", None, &mut owned_candidates);
         }
     }
 
@@ -198,7 +339,11 @@ pub fn parse_threads_html(document: &str) -> ThreadsPost {
             .get("og:title")
             .cloned()
             .unwrap_or_else(|| "Threads post".to_string()),
-        description: meta.get("og:description").cloned().unwrap_or_default(),
+        description: meta
+            .get("og:description")
+            .cloned()
+            .or(target_caption)
+            .unwrap_or_default(),
         thumbnail: meta.get("og:image").cloned().unwrap_or_default(),
         media: typed_media,
     }
@@ -286,7 +431,18 @@ impl ThreadsFetcher for HttpThreadsFetcher {
             let mut resp = self
                 .client
                 .get(current.clone())
-                .header(reqwest::header::USER_AGENT, "Mozilla/5.0 EL-Saver/1.0")
+                .header(
+                    reqwest::header::USER_AGENT,
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                )
+                .header(
+                    reqwest::header::ACCEPT,
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                )
+                .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+                .header("Sec-Fetch-Mode", "navigate")
+                .header("Sec-Fetch-Dest", "document")
+                .header("Sec-Fetch-Site", "none")
                 .send()
                 .await
                 .map_err(|e| e.to_string())?;
@@ -336,7 +492,8 @@ pub async fn extract_threads(
     let inner = async {
         validate_threads_url(url, dns).await?;
         let html = fetcher.fetch_html(url, dns).await?;
-        let parsed = parse_threads_html(&html);
+        let target_code = extract_threads_shortcode(url);
+        let parsed = parse_threads_html_for_code(&html, target_code.as_deref());
         if parsed.media.is_empty() {
             return Err("No public Threads media found".to_string());
         }

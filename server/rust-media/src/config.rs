@@ -1,7 +1,7 @@
 use std::env;
 use std::path::PathBuf;
 
-pub const THREADS_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub const THREADS_MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const THREADS_TIMEOUT_SECS: u64 = 10;
 pub const INFO_RATE_LIMIT: (usize, u64) = (40, 60);
 pub const DOWNLOAD_RATE_LIMIT: (usize, u64) = (20, 60);

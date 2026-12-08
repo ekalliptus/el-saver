@@ -131,8 +131,6 @@ impl YtdlpRunner for SubprocessYtdlpRunner {
             .args([
                 "--ies",
                 "default,-generic",
-                "--proto",
-                "http,https",
                 "--max-filesize",
                 "500M",
                 "--match-filter",

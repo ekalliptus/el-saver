@@ -35,13 +35,29 @@ pub fn cookie_platform(raw_url: &str) -> Option<&'static str> {
     None
 }
 
-/// Return ["--cookies", path] if a cookie file exists for this platform.
+fn has_valid_netscape_cookies(cookie_file: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(cookie_file) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(cookie_file) else {
+        return false;
+    };
+    raw.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty() && !trimmed.starts_with('#') && trimmed.split('\t').count() >= 7
+    })
+}
+
+/// Return ["--cookies", path] only if a non-empty valid Netscape cookie file exists.
 pub fn cookie_args(raw_url: &str, cookie_dir: &Path) -> Vec<String> {
     let Some(platform) = cookie_platform(raw_url) else {
         return Vec::new();
     };
     let cookie_file = cookie_dir.join(format!("{platform}.txt"));
-    if cookie_file.exists() {
+    if has_valid_netscape_cookies(&cookie_file) {
         vec![
             "--cookies".to_string(),
             cookie_file.to_string_lossy().into_owned(),

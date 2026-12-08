@@ -119,7 +119,13 @@ class CookieSyncTest extends TestCase
                 'cobalt_restarted' => false,
             ]);
 
-        $this->assertFileExists(config('elsaver.cookie_path'));
+        $cookiePath = config('elsaver.cookie_path');
+        $this->assertFileExists($cookiePath);
+        if (DIRECTORY_SEPARATOR === '/') {
+            $this->assertSame(0644, fileperms($cookiePath) & 0777);
+        }
+        $decoded = json_decode((string) file_get_contents($cookiePath), true);
+        $this->assertIsArray($decoded['instagram'] ?? null);
 
         $this->withHeaders($headers)
             ->getJson('/cookies')
@@ -209,7 +215,13 @@ class CookieSyncTest extends TestCase
 
         $this->artisan('elsaver:sync-cookies')->assertExitCode(0);
 
-        $this->assertFileExists(config('elsaver.cookie_path'));
+        $cookiePath = config('elsaver.cookie_path');
+        $this->assertFileExists($cookiePath);
+        if (DIRECTORY_SEPARATOR === '/') {
+            $this->assertSame(0644, fileperms($cookiePath) & 0777);
+        }
+        $decoded = json_decode((string) file_get_contents($cookiePath), true);
+        $this->assertIsArray($decoded['youtube'] ?? null);
         $this->assertFileExists($netscape);
     }
 }
