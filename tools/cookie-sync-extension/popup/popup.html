@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EL-Saver Cookie Sync</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="../icons/icon-32.png" width="28" height="28" alt="EL-Saver" class="brand-logo">
+      <div class="brand-copy">
+        <h1 class="brand-title">EL-Saver Sync</h1>
+        <p class="brand-sub" id="profile-label">Memeriksa jendela...</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button
+        type="button"
+        id="theme-toggle"
+        class="btn btn-outline btn-sm"
+        aria-pressed="false"
+      >
+        Gelap
+      </button>
+      <button
+        type="button"
+        id="logout-btn"
+        class="btn btn-outline btn-sm"
+        hidden
+      >
+        Keluar
+      </button>
+    </div>
+  </header>
+
+  <main class="main-content">
+    <div id="status-banner" class="banner" role="status" aria-live="polite" hidden>
+      <div class="banner-body">
+        <p id="status-text" class="banner-text"></p>
+        <a
+          id="status-link"
+          class="banner-link"
+          href="https://saver.ekalliptus.com/admin/security"
+          target="_blank"
+          rel="noopener noreferrer"
+          hidden
+        >
+          Buka Pengaturan Keamanan
+        </a>
+      </div>
+      <button
+        type="button"
+        id="dismiss-banner-btn"
+        class="banner-close"
+        aria-label="Tutup pemberitahuan"
+      >
+        Tutup
+      </button>
+    </div>
+
+    <section id="loading-view" class="panel" aria-live="polite">
+      <p class="muted-note">Memeriksa status browser dan server...</p>
+    </section>
+
+    <section id="login-view" class="panel" hidden aria-labelledby="login-heading">
+      <h2 id="login-heading" class="section-heading">Masuk Admin</h2>
+      <p class="section-desc">
+        Hubungkan ekstensi ke backend EL-Saver untuk mengirim cookie akun cadangan langsung dari browser ini.
+      </p>
+      <form id="login-form" class="login-form" novalidate>
+        <div class="field">
+          <label for="admin-key" class="field-label">Admin key</label>
+          <div class="password-row">
+            <input
+              id="admin-key"
+              name="adminKey"
+              type="password"
+              class="text-input"
+              autocomplete="current-password"
+              placeholder="Masukkan admin key EL-Saver"
+              required
+            >
+            <button
+              type="button"
+              id="toggle-key-btn"
+              class="btn btn-outline btn-sm"
+              aria-pressed="false"
+            >
+              Tampilkan
+            </button>
+          </div>
+        </div>
+        <div class="endpoint-box">
+          <span class="endpoint-label">Endpoint server</span>
+          <code class="endpoint-value">https://api.ekalliptus.com/cookie-sync</code>
+        </div>
+        <button type="submit" id="login-submit-btn" class="btn btn-primary btn-block">
+          Masuk Admin
+        </button>
+      </form>
+      <p class="help-link-row">
+        Atau kelola manual via
+        <a
+          href="https://saver.ekalliptus.com/admin/cookies"
+          target="_blank"
+          rel="noopener noreferrer"
+        >Dashboard Web Admin</a>
+      </p>
+    </section>
+
+    <section id="dashboard-view" class="dashboard" hidden aria-label="Sinkronisasi Cookie">
+      <section class="action-bar" aria-label="Aksi utama">
+        <button
+          type="button"
+          id="sync-all-btn"
+          class="btn btn-primary btn-block"
+          disabled
+        >
+          Sync Semua Siap (0)
+        </button>
+        <p id="ready-hint" class="ready-hint"></p>
+        <div class="secondary-actions">
+          <button type="button" id="refresh-btn" class="btn btn-outline btn-sm">
+            Refresh
+          </button>
+          <button type="button" id="restart-cobalt-btn" class="btn btn-outline btn-sm">
+            Restart Cobalt
+          </button>
+        </div>
+      </section>
+
+      <section class="group-section" aria-labelledby="primary-heading">
+        <h2 id="primary-heading" class="section-heading">Utama: YouTube &amp; Instagram</h2>
+        <div id="primary-list" class="platform-list"></div>
+      </section>
+
+      <details id="secondary-platforms" class="secondary-group">
+        <summary class="secondary-summary">
+          Platform lainnya (Facebook, X, Bilibili, TikTok)
+        </summary>
+        <div id="secondary-list" class="platform-list secondary-list"></div>
+      </details>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <p id="last-sync-text" class="last-sync-text">Belum ada sinkronisasi dari ekstensi ini.</p>
+    <a
+      href="https://saver.ekalliptus.com/admin/cookies"
+      target="_blank"
+      rel="noopener noreferrer"
+      class="footer-link"
+    >
+      Buka Dashboard Admin
+    </a>
+  </footer>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>
