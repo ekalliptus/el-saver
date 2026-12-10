@@ -56,7 +56,7 @@ async function getStoredAuth() {
   return { token, tokenExpiresAt, lastSyncReport };
 }
 
-async function apiRequest(path, { method = "GET", body, token } = {}) {
+async function apiRequest(path, { method = "GET", body, token, timeoutMs = 15000 } = {}) {
   const headers = {
     Accept: "application/json",
   };
@@ -67,6 +67,9 @@ async function apiRequest(path, { method = "GET", body, token } = {}) {
     headers["X-Admin-Token"] = token;
   }
 
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
   let response;
   try {
     response = await fetch(`${API_BASE}${path}`, {
@@ -74,12 +77,21 @@ async function apiRequest(path, { method = "GET", body, token } = {}) {
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
       cache: "no-store",
+      signal: controller.signal,
     });
-  } catch {
+  } catch (error) {
+    if (error && error.name === "AbortError") {
+      throw new WorkerApiError(
+        "Server EL-Saver terlalu lama merespons. Coba tekan Refresh.",
+        0,
+      );
+    }
     throw new WorkerApiError(
       "Gagal terhubung ke server EL-Saver. Periksa koneksi internet Anda.",
       0,
     );
+  } finally {
+    clearTimeout(timeoutId);
   }
 
   let data = null;
@@ -100,15 +112,40 @@ async function apiRequest(path, { method = "GET", body, token } = {}) {
   return data ?? {};
 }
 
-async function getActiveContext() {
-  const [activeTab] = await chrome.tabs.query({
-    active: true,
-    currentWindow: true,
-  });
+async function getActiveContext(tabContext = null) {
+  let activeTab = null;
+  if (
+    tabContext &&
+    typeof tabContext === "object" &&
+    ((typeof tabContext.tabId === "number" && !Number.isNaN(tabContext.tabId)) ||
+      (typeof tabContext.tabUrl === "string" && tabContext.tabUrl !== ""))
+  ) {
+    activeTab = {
+      id: typeof tabContext.tabId === "number" ? tabContext.tabId : undefined,
+      url: typeof tabContext.tabUrl === "string" ? tabContext.tabUrl : "",
+      incognito: Boolean(tabContext.isIncognito),
+    };
+  } else {
+    try {
+      const queried = await chrome.tabs.query({
+        active: true,
+        lastFocusedWindow: true,
+      });
+      activeTab = Array.isArray(queried) ? queried[0] ?? null : null;
+    } catch {
+      activeTab = null;
+    }
+  }
 
-  const stores = await chrome.cookies.getAllCookieStores();
+  let stores = [];
+  try {
+    const foundStores = await chrome.cookies.getAllCookieStores();
+    stores = Array.isArray(foundStores) ? foundStores : [];
+  } catch {
+    stores = [];
+  }
+
   let storeId = activeTab?.cookieStoreId ?? null;
-
   if (!storeId && activeTab?.id !== undefined) {
     const matchedStore = stores.find(
       (store) => Array.isArray(store.tabIds) && store.tabIds.includes(activeTab.id),
@@ -118,13 +155,21 @@ async function getActiveContext() {
     }
   }
 
+  const isIncognito = Boolean(activeTab?.incognito);
+  if (!storeId && isIncognito) {
+    const incogStore = stores.find((store) => store.id === "1");
+    if (incogStore) {
+      storeId = incogStore.id;
+    }
+  }
+
   if (!storeId && stores.length > 0) {
     storeId = stores[0].id;
   }
 
   return {
     storeId,
-    isIncognito: Boolean(activeTab?.incognito),
+    isIncognito,
     activePlatform: detectPlatformFromUrl(activeTab?.url ?? ""),
   };
 }
@@ -143,9 +188,9 @@ async function readPlatformCookies(platform, storeId) {
 
 async function flashBadge(text, color) {
   try {
-    await chrome.action.setBadgeBackgroundColor({ color });
-    await chrome.action.setBadgeText({ text });
-    await chrome.alarms.create(CLEAR_BADGE_ALARM, { delayInMinutes: 0.5 });
+    await chrome.action?.setBadgeBackgroundColor?.({ color });
+    await chrome.action?.setBadgeText?.({ text });
+    await chrome.alarms?.create?.(CLEAR_BADGE_ALARM, { delayInMinutes: 0.5 });
   } catch {
     // Badge updates are non-critical UI hints.
   }
@@ -160,17 +205,28 @@ async function saveSyncReport(summary) {
   return report;
 }
 
-async function handleGetState() {
-  const [context, auth] = await Promise.all([getActiveContext(), getStoredAuth()]);
+async function handleGetState(tabContext = null) {
+  const [context, auth] = await Promise.all([
+    getActiveContext(tabContext),
+    getStoredAuth(),
+  ]);
 
   const browser = {};
   for (const platform of PLATFORMS) {
-    const payload = await readPlatformCookies(platform, context.storeId);
-    browser[platform.id] = {
-      ready: payload.ready,
-      count: payload.count,
-      reason: payload.reason,
-    };
+    try {
+      const payload = await readPlatformCookies(platform, context.storeId);
+      browser[platform.id] = {
+        ready: payload.ready,
+        count: payload.count,
+        reason: payload.reason,
+      };
+    } catch {
+      browser[platform.id] = {
+        ready: false,
+        count: 0,
+        reason: "Gagal membaca cookie browser",
+      };
+    }
   }
 
   let authenticated = Boolean(auth.token);
@@ -303,7 +359,7 @@ async function handleSyncPlatform(message) {
     };
   }
 
-  const context = await getActiveContext();
+  const context = await getActiveContext(message.tabContext ?? null);
   const payload = await readPlatformCookies(platform, context.storeId);
   if (!payload.ready) {
     return {
@@ -316,6 +372,7 @@ async function handleSyncPlatform(message) {
     const res = await apiRequest("/cookies", {
       method: "POST",
       token: auth.token,
+      timeoutMs: 25000,
       body: {
         platform: platform.id,
         cookies: payload.cookieHeader,
@@ -349,7 +406,7 @@ async function handleSyncPlatform(message) {
   }
 }
 
-async function handleSyncAllReady() {
+async function handleSyncAllReady(message = {}) {
   const auth = await getStoredAuth();
   if (!auth.token) {
     return {
@@ -361,7 +418,7 @@ async function handleSyncAllReady() {
     };
   }
 
-  const context = await getActiveContext();
+  const context = await getActiveContext(message.tabContext ?? null);
   const readyTargets = [];
   for (const platform of PLATFORMS) {
     const payload = await readPlatformCookies(platform, context.storeId);
@@ -387,6 +444,7 @@ async function handleSyncAllReady() {
       await apiRequest("/cookies", {
         method: "POST",
         token: auth.token,
+        timeoutMs: 25000,
         body: {
           platform: platform.id,
           cookies: payload.cookieHeader,
@@ -508,6 +566,7 @@ async function handleRestartCobalt() {
     const res = await apiRequest("/restart-cobalt", {
       method: "POST",
       token: auth.token,
+      timeoutMs: 25000,
     });
     const restarted = Boolean(res.restarted);
     return {
@@ -533,23 +592,13 @@ async function handleRestartCobalt() {
   }
 }
 
-chrome.alarms.onAlarm.addListener(async (alarm) => {
-  if (alarm.name === CLEAR_BADGE_ALARM) {
-    try {
-      await chrome.action.setBadgeText({ text: "" });
-    } catch {
-      // Non-critical.
-    }
-  }
-});
-
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
     try {
       const type = message && typeof message.type === "string" ? message.type : "";
       switch (type) {
         case "GET_STATE":
-          sendResponse(await handleGetState());
+          sendResponse(await handleGetState(message?.tabContext ?? null));
           break;
         case "LOGIN":
           sendResponse(await handleLogin(message));
@@ -561,7 +610,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           sendResponse(await handleSyncPlatform(message));
           break;
         case "SYNC_ALL_READY":
-          sendResponse(await handleSyncAllReady());
+          sendResponse(await handleSyncAllReady(message));
           break;
         case "DELETE_PLATFORM":
           sendResponse(await handleDeletePlatform(message));
@@ -581,4 +630,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   })();
 
   return true;
+});
+
+chrome.alarms?.onAlarm?.addListener(async (alarm) => {
+  if (alarm?.name === CLEAR_BADGE_ALARM) {
+    try {
+      await chrome.action?.setBadgeText?.({ text: "" });
+    } catch {
+      // Non-critical.
+    }
+  }
 });

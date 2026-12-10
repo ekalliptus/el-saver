@@ -47,8 +47,48 @@ const ui = {
 let currentState = null;
 let currentBusy = false;
 
+const WORKER_TAB_CONTEXT_TYPES = new Set([
+  "GET_STATE",
+  "SYNC_PLATFORM",
+  "SYNC_ALL_READY",
+]);
+
+async function getPopupTabContext() {
+  try {
+    const tabs = await chrome.tabs?.query?.({
+      active: true,
+      currentWindow: true,
+    });
+    const activeTab = Array.isArray(tabs) ? tabs[0] ?? null : null;
+    if (!activeTab) {
+      return null;
+    }
+    return {
+      tabId: typeof activeTab.id === "number" ? activeTab.id : null,
+      tabUrl: typeof activeTab.url === "string" ? activeTab.url : "",
+      isIncognito: Boolean(activeTab.incognito),
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function sendWorkerMessage(payload) {
-  return chrome.runtime.sendMessage(payload);
+  let message = payload;
+  if (payload && WORKER_TAB_CONTEXT_TYPES.has(payload.type) && !payload.tabContext) {
+    const tabContext = await getPopupTabContext();
+    if (tabContext) {
+      message = { ...payload, tabContext };
+    }
+  }
+
+  const response = await chrome.runtime.sendMessage(message);
+  if (!response || typeof response !== "object") {
+    throw new Error(
+      "Service worker ekstensi tidak merespons. Klik Reload pada ekstensi di chrome://extensions.",
+    );
+  }
+  return response;
 }
 
 function applyTheme(theme) {
@@ -328,16 +368,38 @@ function setBusy(busy) {
   }
 }
 
+function showFatalLoadFallback(error) {
+  ui.loadingView.hidden = true;
+  ui.profileLabel.textContent = "Koneksi ekstensi bermasalah";
+  ui.logoutBtn.hidden = true;
+  ui.dashboardView.hidden = true;
+  ui.loginView.hidden = false;
+  const detail =
+    error instanceof Error && error.message.trim() !== ""
+      ? error.message
+      : "Gagal menghubungi background service worker.";
+  showBanner(detail, "error");
+}
+
 async function refreshState({ preserveBanner = true } = {}) {
   if (!preserveBanner) {
     hideBanner();
   }
-  const state = await sendWorkerMessage({ type: "GET_STATE" });
-  renderState(state);
-  if (state.serverError) {
-    showBanner(state.serverError, state.mustRotate ? "warn" : "error", {
-      showSecurityLink: Boolean(state.mustRotate),
-    });
+  try {
+    const state = await sendWorkerMessage({ type: "GET_STATE" });
+    if (typeof state.authenticated !== "boolean") {
+      throw new Error(
+        "Respons status ekstensi tidak lengkap. Klik Reload pada ekstensi di chrome://extensions.",
+      );
+    }
+    renderState(state);
+    if (state.serverError) {
+      showBanner(state.serverError, state.mustRotate ? "warn" : "error", {
+        showSecurityLink: Boolean(state.mustRotate),
+      });
+    }
+  } catch (error) {
+    showFatalLoadFallback(error);
   }
 }
 
@@ -352,31 +414,45 @@ async function handleLoginSubmit(event) {
 
   setBusy(true);
   hideBanner();
-  const result = await sendWorkerMessage({ type: "LOGIN", adminKey });
-  setBusy(false);
-
-  if (result.ok) {
-    ui.adminKeyInput.value = "";
-    await refreshState({ preserveBanner: true });
-    showBanner(result.message, result.mustRotate ? "warn" : "ok", {
-      showSecurityLink: Boolean(result.mustRotate),
-    });
-  } else {
-    showBanner(result.message ?? "Gagal masuk admin.", "error");
+  try {
+    const result = await sendWorkerMessage({ type: "LOGIN", adminKey });
+    if (result.ok) {
+      ui.adminKeyInput.value = "";
+      await refreshState({ preserveBanner: true });
+      showBanner(result.message, result.mustRotate ? "warn" : "ok", {
+        showSecurityLink: Boolean(result.mustRotate),
+      });
+    } else {
+      showBanner(result.message ?? "Gagal masuk admin.", "error");
+    }
+  } catch (error) {
+    showBanner(
+      error instanceof Error ? error.message : "Gagal masuk admin.",
+      "error",
+    );
+  } finally {
+    setBusy(false);
   }
 }
 
 async function handleSyncAll() {
   setBusy(true);
   showBanner("Menyinkronkan semua platform yang siap...", "info");
-  const result = await sendWorkerMessage({ type: "SYNC_ALL_READY" });
-  setBusy(false);
-
-  await refreshState({ preserveBanner: true });
-  showBanner(
-    result.message ?? "Sinkronisasi selesai.",
-    result.ok ? "ok" : "error",
-  );
+  try {
+    const result = await sendWorkerMessage({ type: "SYNC_ALL_READY" });
+    await refreshState({ preserveBanner: true });
+    showBanner(
+      result.message ?? "Sinkronisasi selesai.",
+      result.ok ? "ok" : "error",
+    );
+  } catch (error) {
+    showBanner(
+      error instanceof Error ? error.message : "Gagal menyinkronkan cookie.",
+      "error",
+    );
+  } finally {
+    setBusy(false);
+  }
 }
 
 async function handlePlatformAction(event) {
@@ -393,38 +469,70 @@ async function handlePlatformAction(event) {
   if (action === "sync") {
     setBusy(true);
     showBanner(`Mengirim cookie ${platform} ke server...`, "info");
-    const result = await sendWorkerMessage({ type: "SYNC_PLATFORM", platform });
-    setBusy(false);
-    await refreshState({ preserveBanner: true });
-    showBanner(
-      result.message ?? "Sinkronisasi selesai.",
-      result.ok ? "ok" : result.mustRotate ? "warn" : "error",
-      { showSecurityLink: Boolean(result.mustRotate) },
-    );
+    try {
+      const result = await sendWorkerMessage({ type: "SYNC_PLATFORM", platform });
+      await refreshState({ preserveBanner: true });
+      showBanner(
+        result.message ?? "Sinkronisasi selesai.",
+        result.ok ? "ok" : result.mustRotate ? "warn" : "error",
+        { showSecurityLink: Boolean(result.mustRotate) },
+      );
+    } catch (error) {
+      showBanner(
+        error instanceof Error ? error.message : "Gagal menyinkronkan cookie.",
+        "error",
+      );
+    } finally {
+      setBusy(false);
+    }
   } else if (action === "delete") {
     setBusy(true);
-    const result = await sendWorkerMessage({ type: "DELETE_PLATFORM", platform });
-    setBusy(false);
-    await refreshState({ preserveBanner: true });
-    showBanner(result.message ?? "Cookie dihapus.", result.ok ? "ok" : "error");
+    try {
+      const result = await sendWorkerMessage({ type: "DELETE_PLATFORM", platform });
+      await refreshState({ preserveBanner: true });
+      showBanner(result.message ?? "Cookie dihapus.", result.ok ? "ok" : "error");
+    } catch (error) {
+      showBanner(
+        error instanceof Error ? error.message : "Gagal menghapus cookie server.",
+        "error",
+      );
+    } finally {
+      setBusy(false);
+    }
   }
 }
 
 async function handleRestartCobalt() {
   setBusy(true);
   showBanner("Me-restart worker Cobalt...", "info");
-  const result = await sendWorkerMessage({ type: "RESTART_COBALT" });
-  setBusy(false);
-  await refreshState({ preserveBanner: true });
-  showBanner(result.message ?? "Selesai.", result.ok ? "ok" : "error");
+  try {
+    const result = await sendWorkerMessage({ type: "RESTART_COBALT" });
+    await refreshState({ preserveBanner: true });
+    showBanner(result.message ?? "Selesai.", result.ok ? "ok" : "error");
+  } catch (error) {
+    showBanner(
+      error instanceof Error ? error.message : "Gagal me-restart Cobalt.",
+      "error",
+    );
+  } finally {
+    setBusy(false);
+  }
 }
 
 async function handleLogout() {
   setBusy(true);
-  const result = await sendWorkerMessage({ type: "LOGOUT" });
-  setBusy(false);
-  await refreshState({ preserveBanner: true });
-  showBanner(result.message ?? "Sesi admin keluar.", "info");
+  try {
+    const result = await sendWorkerMessage({ type: "LOGOUT" });
+    await refreshState({ preserveBanner: true });
+    showBanner(result.message ?? "Sesi admin keluar.", "info");
+  } catch (error) {
+    showBanner(
+      error instanceof Error ? error.message : "Gagal keluar dari sesi admin.",
+      "error",
+    );
+  } finally {
+    setBusy(false);
+  }
 }
 
 ui.themeToggle.addEventListener("click", async () => {
@@ -449,8 +557,11 @@ ui.loginForm.addEventListener("submit", handleLoginSubmit);
 ui.syncAllBtn.addEventListener("click", handleSyncAll);
 ui.refreshBtn.addEventListener("click", async () => {
   setBusy(true);
-  await refreshState({ preserveBanner: false });
-  setBusy(false);
+  try {
+    await refreshState({ preserveBanner: false });
+  } finally {
+    setBusy(false);
+  }
 });
 ui.restartCobaltBtn.addEventListener("click", handleRestartCobalt);
 ui.logoutBtn.addEventListener("click", handleLogout);
@@ -464,6 +575,10 @@ document.addEventListener("keydown", (event) => {
 });
 
 (async () => {
-  await initTheme();
-  await refreshState({ preserveBanner: false });
+  try {
+    await initTheme();
+    await refreshState({ preserveBanner: false });
+  } catch (error) {
+    showFatalLoadFallback(error);
+  }
 })();
