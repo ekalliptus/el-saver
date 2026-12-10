@@ -1,7 +1,7 @@
 name: el_saver
 description: "EL-Saver - Your Ultimate Video Saver"
 publish_to: "none" # Remove this line if you wish to publish to pub.dev
-version: 1.14.24+52
+version: 1.14.25+53
 
 environment:
   sdk: ">=3.4.3 <4.0.0"

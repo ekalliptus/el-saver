@@ -7,6 +7,7 @@ import 'dart:io';
 import '../../../../core/error/failure.dart';
 import '../../domain/entities/download_item.dart';
 import '../../../../core/helpers/dio_helper.dart';
+import '../../../../core/services/share_intent_service.dart';
 import '../../../../core/utils/app_constants.dart';
 import '../../../../core/utils/app_strings.dart';
 import '../../../../core/utils/api_config.dart';
@@ -37,11 +38,17 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
 
   @override
   Future<VideoModel> getVideo(String videoLink) async {
-    // Collect the first meaningful failure so the final error is useful.
+    final normalizedLink =
+        ShareIntentService.extractUrl(videoLink) ?? videoLink.trim();
+    // Collect meaningful failures so the final error is useful.
+    Object? ytdlpFailure;
+    Object? ownCobaltFailure;
     Object? relevantFailure;
     TooManyRequestsFailure? rateLimitFailure;
     AuthRequiredFailure? authFailure;
-    void recordFailure(Object e) {
+    void recordFailure(Object e, {bool isYtdlp = false, bool isOwnCobalt = false}) {
+      if (isYtdlp) ytdlpFailure ??= e;
+      if (isOwnCobalt) ownCobaltFailure ??= e;
       relevantFailure ??= e;
       if (e is TooManyRequestsFailure) {
         rateLimitFailure ??= e;
@@ -52,7 +59,7 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
         return;
       }
       final classified =
-          DownloadErrorClassifier.classify(e.toString(), videoLink);
+          DownloadErrorClassifier.classify(e.toString(), normalizedLink);
       if (classified is TooManyRequestsFailure) {
         rateLimitFailure ??= classified;
       } else if (classified is AuthRequiredFailure) {
@@ -63,7 +70,14 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
     // Build the extractor candidates in an order tuned to the platform, so we
     // hit the most-likely-to-succeed source first instead of always paying the
     // yt-dlp /info leg. Each candidate is an async task returning a VideoModel.
-    final tasks = _extractorsFor(videoLink);
+    final tasks = _extractorsFor(
+      normalizedLink,
+      onOwnBackendFailure: (e, {required isYtdlp}) => recordFailure(
+        e,
+        isYtdlp: isYtdlp,
+        isOwnCobalt: !isYtdlp,
+      ),
+    );
 
     // 1) Primary extractor first (fast, platform-specific).
     try {
@@ -95,10 +109,16 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
       developer.log('Final extractor failure: $relevantFailure',
           name: 'VideoAPI');
     }
+    String? detailedMessage;
+    for (final candidate in [ytdlpFailure, ownCobaltFailure, relevantFailure]) {
+      if (candidate == null) continue;
+      detailedMessage = DownloadErrorClassifier.describeFailure(candidate);
+      if (detailedMessage != null) break;
+    }
     return VideoModel(
       success: false,
-      message: ApiConfig.allApisFailed,
-      srcUrl: videoLink,
+      message: detailedMessage ?? ApiConfig.allApisFailed,
+      srcUrl: normalizedLink,
       ogUrl: "",
       title: "Download Failed",
       picture: "",
@@ -109,27 +129,80 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
     );
   }
 
+  bool _isUnreachableNetworkError(Object error) {
+    if (error is DioException) {
+      return error.type == DioExceptionType.connectionError ||
+          error.type == DioExceptionType.badCertificate ||
+          error.type == DioExceptionType.connectionTimeout ||
+          (error.type == DioExceptionType.unknown &&
+              (error.error is SocketException ||
+                  error.error is HandshakeException ||
+                  error.error is TlsException));
+    }
+    return error is SocketException ||
+        error is HandshakeException ||
+        error is TlsException;
+  }
+
   /// Ordered extractor tasks tuned per platform. The first entry is the primary
   /// (run alone, fast); the remainder are raced in parallel as fallbacks.
-  List<Future<VideoModel> Function()> _extractorsFor(String url) {
+  List<Future<VideoModel> Function()> _extractorsFor(
+    String url, {
+    void Function(Object error, {required bool isYtdlp})? onOwnBackendFailure,
+  }) {
     Future<VideoModel> tikwm() => _tryGetVideoFromTikwm(url);
     Future<VideoModel> ytSequential() async {
+      Object? infoError;
       try {
         final info = await _tryGetVideoInfoFromYtdlp(url);
         if (info.success && info.videoLinks.isNotEmpty) return info;
       } catch (e) {
-        if (e is TooManyRequestsFailure || e is AuthRequiredFailure) rethrow;
-        if (DownloadErrorClassifier.classify(e.toString(), url)
-            is TooManyRequestsFailure) {
+        if (e is TooManyRequestsFailure || e is AuthRequiredFailure) {
+          onOwnBackendFailure?.call(e, isYtdlp: true);
           rethrow;
         }
+        if (DownloadErrorClassifier.classify(e.toString(), url)
+            is TooManyRequestsFailure) {
+          onOwnBackendFailure?.call(e, isYtdlp: true);
+          rethrow;
+        }
+        if (_isUnreachableNetworkError(e)) {
+          onOwnBackendFailure?.call(e, isYtdlp: true);
+          rethrow;
+        }
+        infoError = e;
       }
-      return _tryGetVideoFromYtdlp(url);
+      try {
+        return await _tryGetVideoFromYtdlp(url);
+      } catch (e) {
+        if (e is TooManyRequestsFailure || e is AuthRequiredFailure) {
+          onOwnBackendFailure?.call(e, isYtdlp: true);
+          rethrow;
+        }
+        final chosen = (infoError != null &&
+                DownloadErrorClassifier.describeFailure(e) == null &&
+                DownloadErrorClassifier.describeFailure(infoError) != null)
+            ? infoError
+            : e;
+        onOwnBackendFailure?.call(chosen, isYtdlp: true);
+        if (!identical(chosen, e)) throw chosen;
+        rethrow;
+      }
     }
 
     final cobalt = <Future<VideoModel> Function()>[
       for (final instance in ApiConfig.cobaltInstances)
-        () => _tryGetVideoFromCobalt(instance, url),
+        () async {
+          try {
+            return await _tryGetVideoFromCobalt(instance, url);
+          } catch (e) {
+            if (Uri.tryParse(instance)?.host.toLowerCase() ==
+                'api.ekalliptus.com') {
+              onOwnBackendFailure?.call(e, isYtdlp: false);
+            }
+            rethrow;
+          }
+        },
     ];
 
     if (_isTikTokUrl(url) && ApiConfig.useTikwmFallback) {
@@ -290,7 +363,7 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
         "Content-Type": "application/json",
         "X-Api-Key": ApiConfig.ytdlpApiKey,
       },
-      connectTimeout: const Duration(seconds: 10),
+      connectTimeout: const Duration(seconds: ApiConfig.ytdlpConnectTimeoutSeconds),
       receiveTimeout: const Duration(seconds: 210),
       data: {"url": videoLink, "mode": "audio"},
     );
@@ -415,8 +488,26 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
             message: detail,
           );
         }
+        if (body['errorType']?.toString() == 'bot-challenge') {
+          throw Exception(AppStrings.serverBotChallengeError);
+        }
         if (body['detail'] != null) {
-          throw Exception(detail);
+          final detailText = body['detail'].toString().trim();
+          final status = error.response?.statusCode;
+          final lowerDetail = detailText.toLowerCase();
+          final safeDetail = detailText.length <= 140 &&
+              !lowerDetail.contains('<html') &&
+              !lowerDetail.contains('<!doctype') &&
+              !lowerDetail.contains('stack trace') &&
+              !lowerDetail.contains('traceback');
+          if (status != null &&
+              safeDetail &&
+              detailText.isNotEmpty &&
+              !lowerDetail.contains('http') &&
+              !lowerDetail.contains('only public http(s) urls are supported')) {
+            throw Exception('$detailText (HTTP $status)');
+          }
+          throw Exception(detailText);
         }
       }
       rethrow;
@@ -433,7 +524,7 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
         "Content-Type": "application/json",
         "X-Api-Key": ApiConfig.ytdlpApiKey,
       },
-      connectTimeout: const Duration(seconds: 10),
+      connectTimeout: const Duration(seconds: ApiConfig.ytdlpConnectTimeoutSeconds),
       receiveTimeout:
           const Duration(seconds: ApiConfig.ytdlpInfoTimeoutSeconds),
       data: {"url": videoLink},
@@ -464,7 +555,7 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
         "Content-Type": "application/json",
         "X-Api-Key": ApiConfig.ytdlpApiKey,
       },
-      connectTimeout: const Duration(seconds: 10),
+      connectTimeout: const Duration(seconds: ApiConfig.ytdlpConnectTimeoutSeconds),
       receiveTimeout: const Duration(seconds: 210),
       data: {
         "url": sourceUrl,
@@ -514,7 +605,7 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
         "Content-Type": "application/json",
         "X-Api-Key": apiKey,
       },
-      connectTimeout: const Duration(seconds: 10),
+      connectTimeout: const Duration(seconds: ApiConfig.ytdlpConnectTimeoutSeconds),
       receiveTimeout: const Duration(seconds: 210),
       data: {
         "url": videoLink,

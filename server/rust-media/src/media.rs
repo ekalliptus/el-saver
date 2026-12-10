@@ -1,8 +1,11 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 use url::Url;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaMetadata {
@@ -64,6 +67,77 @@ pub fn cookie_args(raw_url: &str, cookie_dir: &Path) -> Vec<String> {
         ]
     } else {
         Vec::new()
+    }
+}
+
+/// Guard owning a disposable copy of a Netscape cookie file passed to yt-dlp.
+/// Deletes the temp file on drop so yt-dlp's cookie-jar writes never corrupt canonical cookies.
+pub struct PreparedCookieArgs {
+    pub args: Vec<String>,
+    temp_path: Option<PathBuf>,
+}
+
+impl Drop for PreparedCookieArgs {
+    fn drop(&mut self) {
+        if let Some(path) = self.temp_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Copy a valid canonical Netscape cookie file to a unique 0600 temp file for one yt-dlp call.
+pub fn prepare_cookie_args(raw_url: &str, cookie_dir: &Path) -> PreparedCookieArgs {
+    let empty = || PreparedCookieArgs {
+        args: Vec::new(),
+        temp_path: None,
+    };
+    let Some(platform) = cookie_platform(raw_url) else {
+        return empty();
+    };
+    let cookie_file = cookie_dir.join(format!("{platform}.txt"));
+    if !has_valid_netscape_cookies(&cookie_file) {
+        return empty();
+    }
+
+    let bytes = match std::fs::read(&cookie_file) {
+        Ok(data) => data,
+        Err(err) => {
+            tracing::warn!("Failed to read {platform} cookie file: {err}");
+            return empty();
+        }
+    };
+
+    let temp_path =
+        std::env::temp_dir().join(format!("elsaver-cookie-{}.txt", Uuid::new_v4().simple()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = match opts.open(&temp_path) {
+        Ok(f) => f,
+        Err(err) => {
+            tracing::warn!("Failed to create disposable {platform} cookie file: {err}");
+            return empty();
+        }
+    };
+
+    if let Err(err) = file.write_all(&bytes).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(&temp_path);
+        tracing::warn!("Failed to populate disposable {platform} cookie file: {err}");
+        return empty();
+    }
+
+    PreparedCookieArgs {
+        args: vec![
+            "--cookies".to_string(),
+            temp_path.to_string_lossy().into_owned(),
+        ],
+        temp_path: Some(temp_path),
     }
 }
 

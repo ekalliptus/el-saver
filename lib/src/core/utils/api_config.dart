@@ -12,13 +12,14 @@ class ApiConfig {
 
   // Per-request timeouts (seconds). Short connect timeout so dead
   // instances are skipped fast instead of hanging the fallback chain.
-  static const int cobaltConnectTimeoutSeconds = 6;
-  static const int cobaltReceiveTimeoutSeconds = 20;
+  static const int cobaltConnectTimeoutSeconds = 8;
+  static const int cobaltReceiveTimeoutSeconds = 25;
 
-  // yt-dlp /info is only quality discovery — keep it short so a slow/broken
-  // extractor fails fast instead of blocking the whole fetch for minutes.
+  // yt-dlp /info is only quality discovery — keep connect & receive generous
+  // enough for cold starts on slow mobile networks without hanging forever.
   // The heavy /download (server-side merge) still uses its own long timeout.
-  static const int ytdlpInfoTimeoutSeconds = 30;
+  static const int ytdlpConnectTimeoutSeconds = 15;
+  static const int ytdlpInfoTimeoutSeconds = 45;
 
   // Cobalt API key (UUID key registered in the instance's keys.json)
   static const String cobaltApiKey =

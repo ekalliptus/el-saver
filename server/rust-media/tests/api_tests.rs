@@ -162,6 +162,7 @@ impl ThreadsFetcher for MockThreadsFetcher {
 
 struct MockInstagramFetcher {
     result: Result<String, String>,
+    share_result: Option<Result<String, String>>,
     seen_cookies: Arc<Mutex<Vec<Option<String>>>>,
 }
 
@@ -169,6 +170,7 @@ impl MockInstagramFetcher {
     fn ok(html: &str) -> Self {
         Self {
             result: Ok(html.to_string()),
+            share_result: None,
             seen_cookies: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -176,8 +178,14 @@ impl MockInstagramFetcher {
     fn err(msg: &str) -> Self {
         Self {
             result: Err(msg.to_string()),
+            share_result: None,
             seen_cookies: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    fn with_share_result(mut self, result: Result<String, String>) -> Self {
+        self.share_result = Some(result);
+        self
     }
 }
 
@@ -194,6 +202,22 @@ impl InstagramFetcher for MockInstagramFetcher {
             .unwrap()
             .push(cookie_header.map(|s| s.to_string()));
         self.result.clone()
+    }
+
+    async fn resolve_share_url(
+        &self,
+        url: &str,
+        cookie_header: Option<&str>,
+        _dns: &dyn DnsResolver,
+    ) -> Result<String, String> {
+        self.seen_cookies
+            .lock()
+            .unwrap()
+            .push(cookie_header.map(|s| s.to_string()));
+        match &self.share_result {
+            Some(res) => res.clone(),
+            None => Ok(url.to_string()),
+        }
     }
 }
 
@@ -1596,4 +1620,170 @@ async fn instagram_ssr_login_gate_maps_to_auth_required() {
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let body = json_body(resp).await;
     assert_eq!(body["errorType"], "auth-required");
+}
+
+#[tokio::test]
+async fn info_and_download_trim_whitespace_around_url() {
+    let tmp = TempDir::new().unwrap();
+    let runner = Arc::new(MockYtdlpRunner::returning_ok(
+        r#"{"title":"Upin & Ipin","formats":[{"height":720,"ext":"mp4"}]}"#,
+    ));
+    let recorded = runner.recorded_args.clone();
+    let state = make_state(&tmp, runner, Arc::new(MockThreadsFetcher::ok("")));
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(post_json(
+            "/info",
+            Some(TEST_API_KEY),
+            Some("10.8.0.2"),
+            json!({"url": "  https://youtu.be/X4OW-LJW7jk  "}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let calls = recorded.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].last().unwrap(), "https://youtu.be/X4OW-LJW7jk");
+}
+
+#[tokio::test]
+async fn instagram_share_url_resolves_before_extraction_on_info_and_download() {
+    let tmp = TempDir::new().unwrap();
+    let html = r#"
+    <html><head><title>Instagram</title></head><body>
+    <script type="application/json">{"data":{"code":"C8v_5t5S7X-","caption":{"text":"Shared IG reel"},"video_versions":[{"width":720,"height":1280,"url":"https://scontent.cdninstagram.com/shared.mp4"}]}}</script>
+    </body></html>"#;
+
+    let ig_fetcher = Arc::new(
+        MockInstagramFetcher::ok(html)
+            .with_share_result(Ok("https://www.instagram.com/reel/C8v_5t5S7X-/".to_string())),
+    );
+    let runner = Arc::new(MockYtdlpRunner::returning_err(
+        "ERROR: [Instagram] C8v_5t5S7X-: No video formats found!",
+    ));
+    let recorded = runner.recorded_args.clone();
+    let state = make_state_with_instagram(
+        &tmp,
+        runner,
+        Arc::new(MockThreadsFetcher::ok("")),
+        ig_fetcher,
+    );
+    let app = build_router(state);
+
+    let info_resp = app
+        .clone()
+        .oneshot(post_json(
+            "/info",
+            Some(TEST_API_KEY),
+            Some("10.8.0.3"),
+            json!({"url": "https://www.instagram.com/share/BAABC12345"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(info_resp.status(), StatusCode::OK);
+    let info_body = json_body(info_resp).await;
+    assert_eq!(info_body["experimentalExtractor"], "instagram-ssr");
+    assert_eq!(info_body["title"], "Shared IG reel");
+
+    let dl_resp = app
+        .oneshot(post_json(
+            "/download",
+            Some(TEST_API_KEY),
+            Some("10.8.0.3"),
+            json!({"url": "https://www.instagram.com/share/BAABC12345", "quality": "1"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+    let dl_body = json_body(dl_resp).await;
+    assert_eq!(dl_body["status"], "redirect");
+    assert_eq!(dl_body["url"], "https://scontent.cdninstagram.com/shared.mp4");
+
+    let calls = recorded.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].last().unwrap(),
+        "https://www.instagram.com/reel/C8v_5t5S7X-/"
+    );
+}
+
+#[tokio::test]
+async fn instagram_share_redirect_to_login_maps_to_auth_required() {
+    let tmp = TempDir::new().unwrap();
+    let ig_fetcher = Arc::new(
+        MockInstagramFetcher::err("unused")
+            .with_share_result(Err("Instagram login required".to_string())),
+    );
+    let state = make_state_with_instagram(
+        &tmp,
+        Arc::new(MockYtdlpRunner::returning_ok("")),
+        Arc::new(MockThreadsFetcher::ok("")),
+        ig_fetcher,
+    );
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(post_json(
+            "/info",
+            Some(TEST_API_KEY),
+            Some("10.8.0.4"),
+            json!({"url": "https://www.instagram.com/share/Private99"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = json_body(resp).await;
+    assert_eq!(body["errorType"], "auth-required");
+}
+
+#[tokio::test]
+async fn ytdlp_uses_disposable_cookie_copy_without_mutating_canonical_file() {
+    let tmp = TempDir::new().unwrap();
+    let cookie_content = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1900000000\tLOGIN_INFO\tsecret123\n";
+    let captured_cookie_path = Arc::new(Mutex::new(None::<PathBuf>));
+    let captured_ref = captured_cookie_path.clone();
+    let canonical_cookie_path_holder = Arc::new(Mutex::new(None::<PathBuf>));
+    let canonical_ref = canonical_cookie_path_holder.clone();
+
+    let runner = Arc::new(MockYtdlpRunner::from_fn(move |args, _| {
+        let idx = args
+            .iter()
+            .position(|a| a == "--cookies")
+            .expect("--cookies arg present");
+        let passed_path = PathBuf::from(&args[idx + 1]);
+        let canonical = canonical_ref.lock().unwrap().clone().unwrap();
+        assert_ne!(passed_path, canonical);
+        let content = std::fs::read_to_string(&passed_path).unwrap();
+        assert!(content.contains("LOGIN_INFO\tsecret123"));
+        std::fs::write(&passed_path, "corrupted").unwrap();
+        *captured_ref.lock().unwrap() = Some(passed_path);
+        Ok(YtdlpOutput {
+            stdout: r#"{"title":"Protected Video","formats":[{"height":720,"ext":"mp4"}]}"#.to_string(),
+            stderr: String::new(),
+        })
+    }));
+
+    let state = make_state(&tmp, runner, Arc::new(MockThreadsFetcher::ok("")));
+    let canonical_cookie = state.config.cookie_dir.join("youtube.txt");
+    std::fs::write(&canonical_cookie, cookie_content).unwrap();
+    *canonical_cookie_path_holder.lock().unwrap() = Some(canonical_cookie.clone());
+
+    let app = build_router(state);
+    let resp = app
+        .oneshot(post_json(
+            "/info",
+            Some(TEST_API_KEY),
+            Some("10.8.0.5"),
+            json!({"url": "https://youtu.be/X4OW-LJW7jk"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        std::fs::read_to_string(&canonical_cookie).unwrap(),
+        cookie_content
+    );
+    let used_temp = captured_cookie_path.lock().unwrap().clone().unwrap();
+    assert!(!used_temp.exists());
 }

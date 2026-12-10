@@ -7,6 +7,7 @@ import 'package:el_saver/src/core/utils/app_colors.dart';
 
 import '../../../../../core/common_widgets/container_with_shadows.dart';
 import '../../../../../core/common_widgets/custom_elevated_button.dart';
+import '../../../../../core/services/share_intent_service.dart';
 import '../../../../../core/utils/app_strings.dart';
 import '../../../../../core/providers/language_provider.dart';
 import '../../bloc/downloader_bloc/downloader_bloc.dart';
@@ -44,8 +45,14 @@ class DownloaderScreenInputField extends StatelessWidget {
                       child: CustomElevatedBtn(
                         onPressed: () {
                           if (formKey.currentState!.validate()) {
+                            final raw = videoLinkController.text.trim();
+                            final normalized =
+                                ShareIntentService.extractUrl(raw) ?? raw;
+                            if (normalized != videoLinkController.text) {
+                              videoLinkController.text = normalized;
+                            }
                             context.read<DownloaderBloc>().add(
-                                  DownloaderGetVideo(videoLinkController.text),
+                                  DownloaderGetVideo(normalized),
                                 );
                             openDownloadSheet(context);
                           }
@@ -60,10 +67,8 @@ class DownloaderScreenInputField extends StatelessWidget {
                         onPressed: () {
                           Clipboard.getData(Clipboard.kTextPlain).then((value) {
                             final raw = value?.text?.trim() ?? "";
-                            final match =
-                                RegExp(r'https?://\S+').firstMatch(raw);
                             videoLinkController.text =
-                                match?.group(0) ?? raw;
+                                ShareIntentService.extractUrl(raw) ?? raw;
                           });
                         },
                         label: AppStrings.paste,
@@ -92,7 +97,9 @@ class DownloaderScreenInputField extends StatelessWidget {
           fontSize: 16,
         ),
         validator: (String? value) {
-          if (value!.isEmpty) return AppStrings.videoLinkRequired;
+          if (value == null || value.trim().isEmpty) {
+            return AppStrings.videoLinkRequired;
+          }
           return null;
         },
         decoration: InputDecoration(

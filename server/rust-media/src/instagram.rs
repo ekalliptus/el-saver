@@ -13,6 +13,12 @@ use crate::security::{validate_source_url, DnsResolver};
 use crate::threads::{parse_threads_html_for_code, threads_info_response, HttpThreadsFetcher, ThreadsPost};
 
 pub const INSTAGRAM_HOSTS: &[&str] = &["instagram.com", "www.instagram.com", "m.instagram.com"];
+pub const INSTAGRAM_SHARE_HOSTS: &[&str] = &[
+    "instagram.com",
+    "www.instagram.com",
+    "m.instagram.com",
+    "instagr.am",
+];
 
 fn is_valid_shortcode(code: &str) -> bool {
     (4..=64).contains(&code.len())
@@ -50,6 +56,32 @@ pub fn extract_instagram_post_target(raw_url: &str) -> Option<(String, String)> 
 
 pub fn is_instagram_post_url(raw_url: &str) -> bool {
     extract_instagram_post_target(raw_url).is_some()
+}
+
+/// Detect Instagram app share links (`/share/<code...>`, `/share/reel/<code...>`,
+/// `/share/p/<code...>`, `/share/tv/<code...>`) including `instagr.am/share/...`.
+pub fn is_instagram_share_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(|h| h.to_lowercase()) else {
+        return false;
+    };
+    if !INSTAGRAM_SHARE_HOSTS.contains(&host.as_str()) {
+        return false;
+    }
+
+    let parts: Vec<&str> = parsed.path().split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 || parts[0] != "share" {
+        return false;
+    }
+    if matches!(parts[1], "reel" | "reels" | "p" | "tv") {
+        return parts.len() >= 3 && !parts[2].is_empty();
+    }
+    !parts[1].is_empty()
 }
 
 /// Read a Netscape HTTP cookie file into an HTTP `Cookie` request header string.
@@ -92,6 +124,15 @@ pub trait InstagramFetcher: Send + Sync {
         cookie_header: Option<&str>,
         dns: &dyn DnsResolver,
     ) -> Result<String, String>;
+
+    async fn resolve_share_url(
+        &self,
+        url: &str,
+        _cookie_header: Option<&str>,
+        _dns: &dyn DnsResolver,
+    ) -> Result<String, String> {
+        Ok(url.to_string())
+    }
 }
 
 pub struct HttpInstagramFetcher {
@@ -109,12 +150,16 @@ impl Default for HttpInstagramFetcher {
     }
 }
 
-async fn validate_instagram_https_url(raw_url: &str, dns: &dyn DnsResolver) -> Result<Url, String> {
+async fn validate_instagram_url_with_hosts(
+    raw_url: &str,
+    dns: &dyn DnsResolver,
+    allowed_hosts: &[&str],
+) -> Result<Url, String> {
     validate_source_url(raw_url, dns).await?;
     let parsed = Url::parse(raw_url).map_err(|_| "Invalid Instagram URL".to_string())?;
     let host = parsed.host_str().map(|h| h.to_lowercase()).unwrap_or_default();
     if parsed.scheme() != "https"
-        || !INSTAGRAM_HOSTS.contains(&host.as_str())
+        || !allowed_hosts.contains(&host.as_str())
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || !matches!(parsed.port(), None | Some(443))
@@ -122,6 +167,49 @@ async fn validate_instagram_https_url(raw_url: &str, dns: &dyn DnsResolver) -> R
         return Err("Only public HTTPS Instagram URLs are supported".to_string());
     }
     Ok(parsed)
+}
+
+async fn validate_instagram_https_url(raw_url: &str, dns: &dyn DnsResolver) -> Result<Url, String> {
+    validate_instagram_url_with_hosts(raw_url, dns, INSTAGRAM_HOSTS).await
+}
+
+async fn validate_instagram_share_https_url(
+    raw_url: &str,
+    dns: &dyn DnsResolver,
+) -> Result<Url, String> {
+    validate_instagram_url_with_hosts(raw_url, dns, INSTAGRAM_SHARE_HOSTS).await
+}
+
+fn build_instagram_get_request(
+    client: &reqwest::Client,
+    url: Url,
+    cookie_header: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let attach_cookies = url
+        .host_str()
+        .map(|h| INSTAGRAM_HOSTS.contains(&h.to_lowercase().as_str()))
+        .unwrap_or(false);
+    let mut req = client
+        .get(url)
+        .header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
+        .header(
+            reqwest::header::ACCEPT,
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-Dest", "document")
+        .header("Sec-Fetch-Site", "none");
+
+    if attach_cookies {
+        if let Some(cookies) = cookie_header.filter(|c| !c.is_empty()) {
+            req = req.header(reqwest::header::COOKIE, cookies);
+        }
+    }
+    req
 }
 
 #[async_trait]
@@ -136,26 +224,7 @@ impl InstagramFetcher for HttpInstagramFetcher {
         const MAX_REDIRECTS: usize = 5;
 
         for _ in 0..=MAX_REDIRECTS {
-            let mut req = self
-                .client
-                .get(current.clone())
-                .header(
-                    reqwest::header::USER_AGENT,
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                )
-                .header(
-                    reqwest::header::ACCEPT,
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                )
-                .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-                .header("Sec-Fetch-Mode", "navigate")
-                .header("Sec-Fetch-Dest", "document")
-                .header("Sec-Fetch-Site", "none");
-
-            if let Some(cookies) = cookie_header.filter(|c| !c.is_empty()) {
-                req = req.header(reqwest::header::COOKIE, cookies);
-            }
-
+            let req = build_instagram_get_request(&self.client, current.clone(), cookie_header);
             let mut resp = req.send().await.map_err(|e| e.to_string())?;
             let status = resp.status();
 
@@ -200,6 +269,83 @@ impl InstagramFetcher for HttpInstagramFetcher {
 
         Err("Too many redirects".to_string())
     }
+
+    async fn resolve_share_url(
+        &self,
+        url: &str,
+        cookie_header: Option<&str>,
+        dns: &dyn DnsResolver,
+    ) -> Result<String, String> {
+        let mut current = validate_instagram_share_https_url(url, dns).await?;
+        const MAX_REDIRECTS: usize = 5;
+
+        for _ in 0..=MAX_REDIRECTS {
+            if extract_instagram_post_target(current.as_str()).is_some() {
+                return Ok(current.to_string());
+            }
+
+            let req = build_instagram_get_request(&self.client, current.clone(), cookie_header);
+            let resp = req.send().await.map_err(|e| e.to_string())?;
+            let status = resp.status();
+
+            if status.is_redirection() {
+                let loc = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| "Redirect without Location".to_string())?;
+                let next_url = current
+                    .join(loc)
+                    .map_err(|_| "Invalid Instagram redirect URL".to_string())?;
+                let lower_path = next_url.path().to_lowercase();
+                if lower_path.contains("/accounts/login") || lower_path.contains("/challenge") {
+                    return Err("Instagram login required".to_string());
+                }
+                let next_str = if next_url.scheme() == "http" {
+                    let mut upgraded = next_url;
+                    let _ = upgraded.set_scheme("https");
+                    upgraded.to_string()
+                } else {
+                    next_url.to_string()
+                };
+                current = validate_instagram_share_https_url(&next_str, dns).await?;
+                continue;
+            }
+
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                return Err("HTTP Error 429: Too Many Requests".to_string());
+            }
+            if extract_instagram_post_target(current.as_str()).is_some() {
+                return Ok(current.to_string());
+            }
+            return Err("Could not resolve Instagram share link".to_string());
+        }
+
+        Err("Too many redirects".to_string())
+    }
+}
+
+/// Resolve an Instagram `/share/...` link to its canonical `/p/` or `/reel/` URL.
+pub async fn resolve_instagram_share_url(
+    url: &str,
+    cookie_dir: &Path,
+    dns: &dyn DnsResolver,
+    fetcher: &dyn InstagramFetcher,
+) -> Result<String, String> {
+    let normalized = match Url::parse(url) {
+        Ok(mut parsed) if parsed.scheme() == "http" => {
+            let _ = parsed.set_scheme("https");
+            parsed.to_string()
+        }
+        _ => url.to_string(),
+    };
+    validate_instagram_share_https_url(&normalized, dns).await?;
+    let cookie_header = read_netscape_cookie_header(&cookie_dir.join("instagram.txt"));
+    let resolved = fetcher
+        .resolve_share_url(&normalized, cookie_header.as_deref(), dns)
+        .await?;
+    validate_source_url(&resolved, dns).await?;
+    Ok(resolved)
 }
 
 pub async fn extract_instagram_post(
@@ -309,6 +455,19 @@ mod tests {
             extract_instagram_post_target("https://example.com/p/BsOGulcndj-/"),
             None
         );
+    }
+
+    #[test]
+    fn is_instagram_share_url_detects_share_variants_only() {
+        assert!(is_instagram_share_url("https://www.instagram.com/share/BAABC12345"));
+        assert!(is_instagram_share_url("https://instagram.com/share/reel/BAABC12345/?igsh=x"));
+        assert!(is_instagram_share_url("https://www.instagram.com/share/p/BAABC12345/"));
+        assert!(is_instagram_share_url("http://instagr.am/share/BAABC12345"));
+        assert!(!is_instagram_share_url("https://www.instagram.com/share/"));
+        assert!(!is_instagram_share_url("https://www.instagram.com/share/reel/"));
+        assert!(!is_instagram_share_url("https://www.instagram.com/p/BsOGulcndj-/"));
+        assert!(!is_instagram_share_url("https://www.instagram.com/stories/user/12345/"));
+        assert!(!is_instagram_share_url("https://example.com/share/BAABC12345"));
     }
 
     #[test]

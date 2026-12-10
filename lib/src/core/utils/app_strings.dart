@@ -1742,4 +1742,58 @@ class AppStrings {
         return "Activate Free Trial";
     }
   }
+
+  static String get serverConnectionError {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Gagal terhubung ke server EL-Saver. Periksa internet, Private DNS/VPN, atau coba ganti Wi-Fi/data seluler.";
+      case SupportedLanguage.english:
+        return "Could not connect to the EL-Saver server. Check your internet, Private DNS/VPN, or switch Wi-Fi/mobile data.";
+    }
+  }
+
+  static String get serverTlsError {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Koneksi aman (TLS/SSL) ke server ditolak jaringan. Coba matikan VPN/Private DNS sementara atau ganti jaringan.";
+      case SupportedLanguage.english:
+        return "Secure (TLS/SSL) connection to the server was blocked by your network. Try disabling VPN/Private DNS or switching networks.";
+    }
+  }
+
+  static String get serverTimeoutError {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Server terlalu lama merespons (timeout). Coba lagi beberapa saat lagi.";
+      case SupportedLanguage.english:
+        return "The server took too long to respond (timeout). Please try again shortly.";
+    }
+  }
+
+  static String serverHttpError(int statusCode) {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Server mengembalikan error HTTP $statusCode. Coba lagi atau gunakan tautan lain.";
+      case SupportedLanguage.english:
+        return "Server returned HTTP $statusCode. Try again or use a different link.";
+    }
+  }
+
+  static String get invalidLinkError {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Tautan tidak valid. Pastikan menempel tautan http/https yang benar.";
+      case SupportedLanguage.english:
+        return "Invalid link. Make sure you paste a valid http/https URL.";
+    }
+  }
+
+  static String get serverBotChallengeError {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "YouTube sedang meminta verifikasi keamanan di server. Coba lagi sebentar atau perbarui cookie YouTube di panel admin.";
+      case SupportedLanguage.english:
+        return "YouTube requested a bot verification check on the server. Please try again shortly or refresh YouTube cookies in the admin panel.";
+    }
+  }
 }
