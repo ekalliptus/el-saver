@@ -9,6 +9,7 @@ import 'package:el_saver/src/features/social_videos_downloader/domain/mappers.da
 import '../../../../core/error/error_handler.dart';
 import '../../../../core/error/failure.dart';
 import '../../domain/repositories/video_base_repo.dart';
+import '../data_source/download_error_classifier.dart';
 import '../data_source/video_remote_data_source.dart';
 
 class VideoRepo implements VideoBaseRepo {
@@ -34,11 +35,22 @@ class VideoRepo implements VideoBaseRepo {
   }
 
   @override
-  Future<Either<Failure, String>> getAudioUrl(String videoLink) async {
+  Future<Either<Failure, String>> getAudioUrl(String videoLink,
+      {CancelToken? cancelToken}) async {
     try {
-      final url = await remoteDataSource.getAudioUrl(videoLink);
+      final url = await remoteDataSource.getAudioUrl(
+        videoLink,
+        cancelToken: cancelToken,
+      );
       return Right(url);
     } on DioException catch (error) {
+      if (error.type == DioExceptionType.cancel) {
+        return const Left(CancelRequestFailure());
+      }
+      final described = DownloadErrorClassifier.describeFailure(error);
+      if (described != null) {
+        return Left(ServerFailure(message: described));
+      }
       return Left(ErrorHandler.handle(error).failure);
     } on Failure catch (failure) {
       return Left(failure);
@@ -51,10 +63,22 @@ class VideoRepo implements VideoBaseRepo {
 
   @override
   Future<Either<Failure, ResolvedMedia>> resolveMedia(
-      String sourceUrl, VideoLink option) async {
+      String sourceUrl, VideoLink option,
+      {CancelToken? cancelToken}) async {
     try {
-      return Right(await remoteDataSource.resolveMedia(sourceUrl, option));
+      return Right(await remoteDataSource.resolveMedia(
+        sourceUrl,
+        option,
+        cancelToken: cancelToken,
+      ));
     } on DioException catch (error) {
+      if (error.type == DioExceptionType.cancel) {
+        return const Left(CancelRequestFailure());
+      }
+      final described = DownloadErrorClassifier.describeFailure(error);
+      if (described != null) {
+        return Left(ServerFailure(message: described));
+      }
       return Left(ErrorHandler.handle(error).failure);
     } on Failure catch (failure) {
       return Left(failure);

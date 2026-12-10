@@ -50,10 +50,12 @@ class DownloaderGetVideoFailure extends DownloaderState {
 }
 
 class DownloaderSaveVideoLoading extends DownloaderState {
-  const DownloaderSaveVideoLoading();
+  final String? path;
+
+  const DownloaderSaveVideoLoading({this.path});
 
   @override
-  List<Object?> get props => [];
+  List<Object?> get props => [path];
 }
 
 class DownloaderSaveVideoProgress extends DownloaderState {

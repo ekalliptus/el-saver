@@ -85,40 +85,34 @@ class DownloaderBloc extends Bloc<DownloaderEvent, DownloaderState> {
     DownloaderGetAudio event,
     Emitter<DownloaderState> emit,
   ) async {
-    emit(const DownloaderGetVideoLoading());
-    final result = await getAudioUrlUseCase(event.video.srcUrl);
-    result.fold(
-      (left) => emit(DownloaderGetVideoFailure(left.message)),
-      (audioUrl) {
-        // Attach the resolved MP3 link and hand off to the normal save flow.
-        const audioQuality = "🎵 Audio (MP3)";
-        final withAudio = Video(
-          success: event.video.success,
-          message: event.video.message,
-          srcUrl: event.video.srcUrl,
-          ogUrl: event.video.ogUrl,
-          title: event.video.title,
-          picture: event.video.picture,
-          images: event.video.images,
-          timeTaken: event.video.timeTaken,
-          rId: event.video.rId,
-          videoLinks: [
-            VideoLink(
-              quality: audioQuality,
-              link: audioUrl,
-              isAudio: true,
-              mode: 'audio',
-              extension: '.mp3',
-            ),
-          ],
-          stats: event.video.stats,
-        );
-        add(DownloaderSaveVideo(
-          video: withAudio,
-          selectedLink: withAudio.videoLinks.single,
-        ));
-      },
+    const audioQuality = "🎵 Audio (MP3)";
+    const audioOption = VideoLink(
+      id: 'audio-mp3',
+      quality: audioQuality,
+      link: '',
+      isAudio: true,
+      mediaKind: MediaKind.audio,
+      mode: 'audio',
+      extension: '.mp3',
+      isDeferred: true,
     );
+    final withAudio = Video(
+      success: event.video.success,
+      message: event.video.message,
+      srcUrl: event.video.srcUrl,
+      ogUrl: event.video.ogUrl,
+      title: event.video.title,
+      picture: event.video.picture,
+      images: event.video.images,
+      timeTaken: event.video.timeTaken,
+      rId: event.video.rId,
+      videoLinks: const [audioOption],
+      stats: event.video.stats,
+    );
+    add(DownloaderSaveVideo(
+      video: withAudio,
+      selectedLink: audioOption,
+    ));
   }
 
   Future<void> _saveVideo(
@@ -126,10 +120,51 @@ class DownloaderBloc extends Bloc<DownloaderEvent, DownloaderState> {
     Emitter<DownloaderState> emit,
   ) async {
     final selectedVideoLink = event.selectedLink;
+    final initialPath = await _getPathById(
+      event.video.rId,
+      optionId: selectedVideoLink.id,
+      quality: selectedVideoLink.quality,
+      extension: selectedVideoLink.extension,
+    );
+
+    // Reject a duplicate tap while the same item is already preparing or downloading;
+    // a second CancelToken would orphan the first request.
+    if (_cancelTokens.containsKey(initialPath)) return;
+
+    final platform = DownloadItem.detectPlatform(event.video.srcUrl);
+    final videoTitle = _extractVideoTitle(event.video.title);
+    final cancelToken = CancelToken();
+    _cancelTokens[initialPath] = cancelToken;
+
+    final initialItem = DownloadItem(
+      video: event.video,
+      selectedLink: selectedVideoLink.link,
+      selectedLinkId: selectedVideoLink.id,
+      status: DownloadStatus.downloading,
+      path: initialPath,
+      progress: 0.0,
+      platform: platform,
+      videoTitle: videoTitle,
+      downloadTime: DateTime.now(),
+    );
+
+    _upsertItemByPath(initialItem);
+    await _saveDownloadHistory();
+    LocalNotificationService.instance
+        .downloadProgress(initialPath, videoTitle, 0);
+    emit(DownloaderSaveVideoLoading(path: initialPath));
+
     final resolution = await resolveMediaUseCase(ResolveMediaParams(
       sourceUrl: event.video.srcUrl,
       option: selectedVideoLink,
+      cancelToken: cancelToken,
     ));
+
+    if (cancelToken.isCancelled) {
+      _cancelTokens.remove(initialPath);
+      return;
+    }
+
     String? resolutionError;
     dynamic resolved;
     resolution.fold(
@@ -137,10 +172,22 @@ class DownloaderBloc extends Bloc<DownloaderEvent, DownloaderState> {
       (media) => resolved = media,
     );
     if (resolved == null) {
-      emit(DownloaderSaveVideoFailure(
-          resolutionError ?? AppStrings.failedToPrepareMedia));
+      _cancelTokens.remove(initialPath);
+      final message = resolutionError ?? AppStrings.failedToPrepareMedia;
+      _patchItemByPath(
+        initialPath,
+        (d) => d.copyWith(
+          status: DownloadStatus.error,
+          progress: 0.0,
+        ),
+      );
+      await _saveDownloadHistory();
+      LocalNotificationService.instance
+          .downloadFailed(initialPath, videoTitle, message);
+      emit(DownloaderSaveVideoFailure(message));
       return;
     }
+
     final selectedLink = resolved.url as String;
     final path = await _getPathById(
       event.video.rId,
@@ -149,33 +196,30 @@ class DownloaderBloc extends Bloc<DownloaderEvent, DownloaderState> {
       extension: resolved.extension as String,
     );
 
-    final platform = DownloadItem.detectPlatform(event.video.srcUrl);
-    final videoTitle = _extractVideoTitle(event.video.title);
+    if (path != initialPath && _cancelTokens.containsKey(path)) {
+      _cancelTokens.remove(initialPath);
+      _removeItemByPath(initialPath);
+      await _saveDownloadHistory();
+      LocalNotificationService.instance.cancelDownload(initialPath);
+      return;
+    }
 
-    // Reject a duplicate tap on the same file while its download is active;
-    // a second CancelToken would orphan the first request.
-    if (_cancelTokens.containsKey(path)) return;
-
-    DownloadItem item = DownloadItem(
-      video: event.video,
-      selectedLink: selectedLink,
-      selectedLinkId: selectedVideoLink.id,
-      status: DownloadStatus.downloading,
-      path: path,
-      progress: 0.0,
-      platform: platform,
-      videoTitle: videoTitle,
-      downloadTime: DateTime.now(),
-    );
-
-    _upsertItemByPath(item);
-    await _saveDownloadHistory();
-    LocalNotificationService.instance.downloadProgress(path, videoTitle, 0);
-    emit(const DownloaderSaveVideoLoading());
-
-    // Create CancelToken for this download
-    final cancelToken = CancelToken();
-    _cancelTokens[path] = cancelToken;
+    if (path != initialPath) {
+      _cancelTokens.remove(initialPath);
+      _cancelTokens[path] = cancelToken;
+      _migrateItemPath(
+        fromPath: initialPath,
+        toPath: path,
+        selectedLink: selectedLink,
+      );
+      await _saveDownloadHistory();
+      LocalNotificationService.instance.cancelDownload(initialPath);
+      LocalNotificationService.instance.downloadProgress(path, videoTitle, 0);
+      emit(DownloaderSaveVideoLoading(path: path));
+    } else {
+      _patchItemByPath(path, (d) => d.copyWith(selectedLink: selectedLink));
+      await _saveDownloadHistory();
+    }
 
     // Progress callback - no broken checks, just throttle by time
     DateTime? lastProgressUpdate;
@@ -348,6 +392,28 @@ class DownloaderBloc extends Bloc<DownloaderEvent, DownloaderState> {
       newDownloads.add(item);
     } else {
       newDownloads[i] = item;
+    }
+  }
+
+  void _removeItemByPath(String path) {
+    newDownloads.removeWhere((d) => d.path == path);
+  }
+
+  void _migrateItemPath({
+    required String fromPath,
+    required String toPath,
+    required String selectedLink,
+  }) {
+    final idx = newDownloads.indexWhere((d) => d.path == fromPath);
+    if (idx == -1) return;
+    newDownloads[idx] = newDownloads[idx].copyWith(
+      path: toPath,
+      selectedLink: selectedLink,
+    );
+    for (int i = newDownloads.length - 1; i >= 0; i--) {
+      if (i != idx && newDownloads[i].path == toPath) {
+        newDownloads.removeAt(i);
+      }
     }
   }
 

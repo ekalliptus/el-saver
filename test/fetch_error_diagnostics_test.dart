@@ -1,10 +1,12 @@
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:el_saver/src/core/error/failure.dart';
 import 'package:el_saver/src/core/helpers/dio_helper.dart';
 import 'package:el_saver/src/core/utils/api_config.dart';
 import 'package:el_saver/src/core/utils/app_strings.dart';
 import 'package:el_saver/src/features/social_videos_downloader/data/data_source/video_remote_data_source.dart';
+import 'package:el_saver/src/features/social_videos_downloader/domain/entities/video_link.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _FakeDioHelper implements DioHelper {
@@ -14,7 +16,12 @@ class _FakeDioHelper implements DioHelper {
     dynamic data,
   }) onPost;
 
-  _FakeDioHelper(this.onPost);
+  final Future<Response<dynamic>> Function({
+    required String path,
+    String? baseUrl,
+  })? onGet;
+
+  _FakeDioHelper(this.onPost, {this.onGet});
 
   @override
   Dio get dio => Dio();
@@ -39,6 +46,9 @@ class _FakeDioHelper implements DioHelper {
     String? baseUrl,
     Map<String, dynamic>? customHeaders,
   }) {
+    if (onGet != null) {
+      return onGet!(path: path, baseUrl: baseUrl);
+    }
     throw UnimplementedError();
   }
 
@@ -273,5 +283,277 @@ void main() {
     final result = await ds.getVideo(ytUrl);
     expect(result.success, isFalse);
     expect(result.message, AppStrings.serverBotChallengeError);
+  });
+
+  test('Threads URL routes directly to yt-dlp /info before Cobalt', () async {
+    const threadsUrl = 'https://www.threads.com/%40zuck/post/Dgps-VkkfXs';
+    final calls = <String>[];
+    final ds = TiktokVideoRemoteDataSource(
+      dioHelper: _FakeDioHelper(({required path, baseUrl, data}) async {
+        calls.add('$baseUrl$path');
+        if (baseUrl == ApiConfig.ytdlpApiUrl && path == '/info') {
+          return Response<dynamic>(
+            requestOptions: RequestOptions(path: path),
+            statusCode: 200,
+            data: {
+              'status': 'ok',
+              'title': 'Public thread',
+              'thumbnail': 'https://cdn.example/thumb.jpg',
+              'formats': [
+                {
+                  'quality': 'Video 1',
+                  'height': 1,
+                  'extension': '.mp4',
+                  'mediaKind': 'video',
+                }
+              ],
+            },
+          );
+        }
+        throw UnimplementedError('Unexpected fallback call to $baseUrl$path');
+      }),
+    );
+
+    final result = await ds.getVideo(threadsUrl);
+    expect(result.success, isTrue);
+    expect(calls, ['${ApiConfig.ytdlpApiUrl}/info']);
+  });
+
+  test('resolveMedia uses async /jobs/download polling and resolves /files URL',
+      () async {
+    final calls = <String>[];
+    var polls = 0;
+    final ds = TiktokVideoRemoteDataSource(
+      pollInterval: const Duration(milliseconds: 1),
+      dioHelper: _FakeDioHelper(
+        ({required path, baseUrl, data}) async {
+          calls.add('POST $baseUrl$path');
+          return Response<dynamic>(
+            requestOptions: RequestOptions(path: path),
+            statusCode: 202,
+            data: {'jobId': '0123456789abcdef0123456789abcdef', 'status': 'queued'},
+          );
+        },
+        onGet: ({required path, baseUrl}) async {
+          calls.add('GET $baseUrl$path');
+          polls++;
+          if (polls == 1) {
+            return Response<dynamic>(
+              requestOptions: RequestOptions(path: path),
+              statusCode: 200,
+              data: {
+                'jobId': '0123456789abcdef0123456789abcdef',
+                'status': 'processing',
+              },
+            );
+          }
+          return Response<dynamic>(
+            requestOptions: RequestOptions(path: path),
+            statusCode: 200,
+            data: {
+              'jobId': '0123456789abcdef0123456789abcdef',
+              'status': 'done',
+              'result': {
+                'status': 'tunnel',
+                'url': '/files/merged123.mp4',
+                'filename': 'Upin & Ipin.mp4',
+                'mediaKind': 'video',
+              },
+            },
+          );
+        },
+      ),
+    );
+
+    final media = await ds.resolveMedia(
+      ytUrl,
+      const VideoLink(
+        id: 'quality-1080',
+        quality: '1080p',
+        link: '',
+        height: 1080,
+        isDeferred: true,
+      ),
+    );
+
+    expect(media.url, '${ApiConfig.ytdlpApiUrl}/files/merged123.mp4');
+    expect(media.extension, '.mp4');
+    expect(calls, [
+      'POST ${ApiConfig.ytdlpApiUrl}/jobs/download',
+      'GET ${ApiConfig.ytdlpApiUrl}/jobs/0123456789abcdef0123456789abcdef',
+      'GET ${ApiConfig.ytdlpApiUrl}/jobs/0123456789abcdef0123456789abcdef',
+    ]);
+  });
+
+  test('resolveMedia falls back to synchronous /download when /jobs/download returns 404',
+      () async {
+    final calls = <String>[];
+    final ds = TiktokVideoRemoteDataSource(
+      pollInterval: const Duration(milliseconds: 1),
+      dioHelper: _FakeDioHelper(({required path, baseUrl, data}) async {
+        calls.add('POST $path');
+        if (path == '/jobs/download') {
+          throw DioException(
+            requestOptions: RequestOptions(path: path),
+            type: DioExceptionType.badResponse,
+            response: Response<dynamic>(
+              requestOptions: RequestOptions(path: path),
+              statusCode: 404,
+              data: {'detail': 'Not Found'},
+            ),
+          );
+        }
+        return Response<dynamic>(
+          requestOptions: RequestOptions(path: path),
+          statusCode: 200,
+          data: {
+            'status': 'tunnel',
+            'url': '/files/legacy.mp4',
+            'filename': 'video.mp4',
+            'mediaKind': 'video',
+          },
+        );
+      }),
+    );
+
+    final media = await ds.resolveMedia(
+      ytUrl,
+      const VideoLink(
+        id: 'quality-720',
+        quality: '720p',
+        link: '',
+        height: 720,
+        isDeferred: true,
+      ),
+    );
+
+    expect(media.url, '${ApiConfig.ytdlpApiUrl}/files/legacy.mp4');
+    expect(calls, ['POST /jobs/download', 'POST /download']);
+  });
+
+  test('resolveMedia surfaces job error classification and honors CancelToken',
+      () async {
+    final botDs = TiktokVideoRemoteDataSource(
+      pollInterval: const Duration(milliseconds: 1),
+      dioHelper: _FakeDioHelper(
+        ({required path, baseUrl, data}) async => Response<dynamic>(
+          requestOptions: RequestOptions(path: path),
+          statusCode: 202,
+          data: {'jobId': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'status': 'queued'},
+        ),
+        onGet: ({required path, baseUrl}) async => Response<dynamic>(
+          requestOptions: RequestOptions(path: path),
+          statusCode: 200,
+          data: {
+            'jobId': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            'status': 'error',
+            'detail': 'Sign in to confirm you are not a bot',
+            'errorType': 'bot-challenge',
+          },
+        ),
+      ),
+    );
+
+    await expectLater(
+      botDs.resolveMedia(
+        ytUrl,
+        const VideoLink(
+          id: 'quality-720',
+          quality: '720p',
+          link: '',
+          height: 720,
+          isDeferred: true,
+        ),
+      ),
+      throwsA(
+        isA<Exception>().having(
+          (e) => e.toString(),
+          'message',
+          contains(AppStrings.serverBotChallengeError),
+        ),
+      ),
+    );
+
+    final authDs = TiktokVideoRemoteDataSource(
+      pollInterval: const Duration(milliseconds: 1),
+      dioHelper: _FakeDioHelper(
+        ({required path, baseUrl, data}) async => Response<dynamic>(
+          requestOptions: RequestOptions(path: path),
+          statusCode: 202,
+          data: {'jobId': 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'status': 'queued'},
+        ),
+        onGet: ({required path, baseUrl}) async => Response<dynamic>(
+          requestOptions: RequestOptions(path: path),
+          statusCode: 200,
+          data: {
+            'jobId': 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+            'status': 'error',
+            'detail': 'Private video',
+            'errorType': 'auth-required',
+          },
+        ),
+      ),
+    );
+
+    await expectLater(
+      authDs.resolveMedia(
+        ytUrl,
+        const VideoLink(
+          id: 'quality-720',
+          quality: '720p',
+          link: '',
+          height: 720,
+          isDeferred: true,
+        ),
+      ),
+      throwsA(isA<AuthRequiredFailure>()),
+    );
+
+    final cancelToken = CancelToken();
+    final cancelDs = TiktokVideoRemoteDataSource(
+      pollInterval: const Duration(seconds: 30),
+      dioHelper: _FakeDioHelper(
+        ({required path, baseUrl, data}) async {
+          Future<void>.delayed(
+            const Duration(milliseconds: 10),
+            () => cancelToken.cancel('user paused'),
+          );
+          return Response<dynamic>(
+            requestOptions: RequestOptions(path: path),
+            statusCode: 202,
+            data: {
+              'jobId': 'cccccccccccccccccccccccccccccccc',
+              'status': 'queued',
+            },
+          );
+        },
+        onGet: ({required path, baseUrl}) async => Response<dynamic>(
+          requestOptions: RequestOptions(path: path),
+          statusCode: 200,
+          data: {'status': 'processing'},
+        ),
+      ),
+    );
+
+    await expectLater(
+      cancelDs.resolveMedia(
+        ytUrl,
+        const VideoLink(
+          id: 'quality-720',
+          quality: '720p',
+          link: '',
+          height: 720,
+          isDeferred: true,
+        ),
+        cancelToken: cancelToken,
+      ),
+      throwsA(
+        isA<DioException>().having(
+          (e) => e.type,
+          'type',
+          DioExceptionType.cancel,
+        ),
+      ),
+    );
   });
 }

@@ -70,13 +70,17 @@ class _FakeDioHelper implements DioHelper {
 
 class _SaveErrorDataSource implements VideoBaseRemoteDataSource {
   @override
-  Future<String> getAudioUrl(String videoLink) async => '';
+  Future<String> getAudioUrl(String videoLink,
+          {CancelToken? cancelToken}) async =>
+      '';
 
   @override
-  Future<VideoModel> getVideo(String videoLink) async => throw UnimplementedError();
+  Future<VideoModel> getVideo(String videoLink) async =>
+      throw UnimplementedError();
 
   @override
-  Future<ResolvedMedia> resolveMedia(String sourceUrl, VideoLink option) async =>
+  Future<ResolvedMedia> resolveMedia(String sourceUrl, VideoLink option,
+          {CancelToken? cancelToken}) async =>
       throw UnimplementedError();
 
   @override

@@ -3,6 +3,7 @@ pub mod config;
 pub mod errors;
 pub mod handlers;
 pub mod instagram;
+pub mod jobs;
 pub mod media;
 pub mod security;
 pub mod threads;
@@ -17,7 +18,9 @@ use axum::Router;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
-use crate::handlers::{get_download, get_info, health, serve_file, AppState};
+use crate::handlers::{
+    create_download_job, get_download, get_download_job, get_info, health, serve_file, AppState,
+};
 
 /// Build the Axum router matching the legacy FastAPI endpoints and middleware.
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -34,6 +37,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/info", post(get_info))
         .route("/download", post(get_download))
+        .route("/jobs/download", post(create_download_job))
+        .route("/jobs/{job_id}", get(get_download_job))
         .route("/files/{filename}", get(serve_file))
         .with_state(state)
         .layer(DefaultBodyLimit::max(64 * 1024))

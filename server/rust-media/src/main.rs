@@ -11,6 +11,7 @@ use el_saver_media::cache::InfoCache;
 use el_saver_media::config::AppConfig;
 use el_saver_media::handlers::AppState;
 use el_saver_media::instagram::HttpInstagramFetcher;
+use el_saver_media::jobs::DownloadJobStore;
 use el_saver_media::security::{sweep_expired_downloads, RateLimiter, SystemDnsResolver};
 use el_saver_media::threads::HttpThreadsFetcher;
 use el_saver_media::ytdlp::SubprocessYtdlpRunner;
@@ -49,6 +50,7 @@ async fn main() {
             Duration::from_secs(config.info_cache_ttl_secs),
             config.info_cache_max_entries,
         ),
+        jobs: DownloadJobStore::new(),
         health_cache: RwLock::new(None),
         config,
         rate_limiter: RateLimiter::default(),

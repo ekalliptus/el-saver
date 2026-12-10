@@ -9,10 +9,12 @@ import 'package:dartz/dartz.dart';
 abstract class VideoBaseRepo {
   Future<Either<Failure, Video>> getVideo(String videoLink);
 
-  Future<Either<Failure, String>> getAudioUrl(String videoLink);
+  Future<Either<Failure, String>> getAudioUrl(String videoLink,
+      {CancelToken? cancelToken});
 
   Future<Either<Failure, ResolvedMedia>> resolveMedia(
-      String sourceUrl, VideoLink option);
+      String sourceUrl, VideoLink option,
+      {CancelToken? cancelToken});
 
   Future<Either<Failure, String>> saveVideo({
     required String videoLink,

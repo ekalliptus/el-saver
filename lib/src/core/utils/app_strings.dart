@@ -1796,4 +1796,13 @@ class AppStrings {
         return "YouTube requested a bot verification check on the server. Please try again shortly or refresh YouTube cookies in the admin panel.";
     }
   }
+
+  static String get preparingMedia {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Menyiapkan media di server...";
+      case SupportedLanguage.english:
+        return "Preparing media on server...";
+    }
+  }
 }

@@ -21,6 +21,7 @@ use el_saver_media::config::AppConfig;
 use el_saver_media::errors::classify_error;
 use el_saver_media::handlers::AppState;
 use el_saver_media::instagram::InstagramFetcher;
+use el_saver_media::jobs::DownloadJobStore;
 use el_saver_media::media::{
     build_info_response, cookie_args, cookie_platform, download_response, is_manifest_stream_url,
     sanitize_title,
@@ -29,8 +30,8 @@ use el_saver_media::security::{
     extract_client_ip, sweep_expired_downloads, validate_source_url, DnsResolver, RateLimiter,
 };
 use el_saver_media::threads::{
-    extract_threads, extract_threads_shortcode, parse_threads_html, parse_threads_html_for_code,
-    validate_threads_url, HttpThreadsFetcher, ThreadsFetcher,
+    extract_threads, extract_threads_shortcode, extract_threads_with_cookies, parse_threads_html,
+    parse_threads_html_for_code, validate_threads_url, HttpThreadsFetcher, ThreadsFetcher,
 };
 use el_saver_media::ytdlp::{YtdlpOutput, YtdlpRunner};
 
@@ -255,6 +256,7 @@ fn make_state_with_instagram(
         info_semaphore: Arc::new(Semaphore::new(8)),
         download_semaphore: Arc::new(Semaphore::new(4)),
         info_cache: InfoCache::new(Duration::from_secs(120), 64),
+        jobs: DownloadJobStore::new(),
         health_cache: RwLock::new(None),
     })
 }
@@ -1786,4 +1788,293 @@ async fn ytdlp_uses_disposable_cookie_copy_without_mutating_canonical_file() {
     );
     let used_temp = captured_cookie_path.lock().unwrap().clone().unwrap();
     assert!(!used_temp.exists());
+}
+
+struct CookieAwareThreadsFetcher {
+    unauth_html: String,
+    auth_html: String,
+    seen_cookies: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+#[async_trait]
+impl ThreadsFetcher for CookieAwareThreadsFetcher {
+    async fn fetch_html(&self, url: &str, dns: &dyn DnsResolver) -> Result<String, String> {
+        self.fetch_html_with_cookies(url, None, dns).await
+    }
+
+    async fn fetch_html_with_cookies(
+        &self,
+        _url: &str,
+        cookie_header: Option<&str>,
+        _dns: &dyn DnsResolver,
+    ) -> Result<String, String> {
+        self.seen_cookies
+            .lock()
+            .unwrap()
+            .push(cookie_header.map(str::to_string));
+        if cookie_header.is_some() {
+            Ok(self.auth_html.clone())
+        } else {
+            Ok(self.unauth_html.clone())
+        }
+    }
+}
+
+#[tokio::test]
+async fn threads_validator_accepts_encoded_handles_post_share_and_mobile_hosts() {
+    let dns = MockDnsResolver::global_only();
+    for ok_url in [
+        "https://www.threads.com/%40zuck/post/Dgps-VkkfXs",
+        "https://www.threads.com/post/Dgps-VkkfXs",
+        "https://www.threads.com/zuck/post/Dgps-VkkfXs",
+        "https://m.threads.com/@zuck/post/Dgps-VkkfXs",
+        "https://m.threads.net/t/Dgps-VkkfXs",
+        "https://www.threads.com/share/Abc123",
+    ] {
+        validate_threads_url(ok_url, &dns).await.unwrap();
+    }
+
+    assert_eq!(
+        extract_threads_shortcode("https://www.threads.com/%40zuck/post/Dgps-VkkfXs").as_deref(),
+        Some("Dgps-VkkfXs")
+    );
+    assert_eq!(
+        extract_threads_shortcode("https://www.threads.com/post/Dgps-VkkfXs").as_deref(),
+        Some("Dgps-VkkfXs")
+    );
+    assert_eq!(
+        extract_threads_shortcode("https://www.threads.com/zuck/post/Dgps-VkkfXs").as_deref(),
+        Some("Dgps-VkkfXs")
+    );
+
+    for bad_url in [
+        "https://www.threads.com/accounts/post/Dgps-VkkfXs",
+        "https://www.threads.com/login/post/Dgps-VkkfXs",
+        "https://www.threads.com/login",
+        "https://www.threads.com/",
+    ] {
+        assert!(
+            validate_threads_url(bad_url, &dns).await.is_err(),
+            "expected error for {bad_url}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn threads_download_treats_1080_quality_as_default_first_item() {
+    let tmp = TempDir::new().unwrap();
+    let state = make_state(
+        &tmp,
+        Arc::new(MockYtdlpRunner::returning_ok("")),
+        Arc::new(MockThreadsFetcher::ok(THREADS_HTML)),
+    );
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(post_json(
+            "/download",
+            Some(TEST_API_KEY),
+            Some("10.8.0.6"),
+            json!({
+                "url": "https://www.threads.com/%40zuck/post/Dgps-VkkfXs",
+                "quality": "1080"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["status"], "redirect");
+    assert_eq!(body["url"], "https://cdn.example/video.mp4");
+}
+
+#[tokio::test]
+async fn threads_falls_back_to_instagram_cookies_when_unauthenticated_has_no_media() {
+    let tmp = TempDir::new().unwrap();
+    let dns = MockDnsResolver::global_only();
+    let cookie_dir = tmp.path().join("cookies");
+    std::fs::create_dir_all(&cookie_dir).unwrap();
+    std::fs::write(
+        cookie_dir.join("instagram.txt"),
+        "# Netscape HTTP Cookie File\n.instagram.com\tTRUE\t/\tTRUE\t1900000000\tsessionid\tsecret99\n",
+    )
+    .unwrap();
+
+    let fetcher = CookieAwareThreadsFetcher {
+        unauth_html: "<html><body><div>Empty shell</div></body></html>".to_string(),
+        auth_html: THREADS_HTML.to_string(),
+        seen_cookies: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    let post = extract_threads_with_cookies(
+        "https://www.threads.com/%40u/post/abc",
+        &cookie_dir,
+        &dns,
+        &fetcher,
+    )
+    .await
+    .unwrap();
+    assert!(!post.media.is_empty());
+
+    let seen = fetcher.seen_cookies.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![None, Some("sessionid=secret99".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn async_download_job_lifecycle_for_youtube_and_files_serving() {
+    let tmp = TempDir::new().unwrap();
+    let runner = Arc::new(MockYtdlpRunner::from_fn(|args, _| {
+        let f_idx = args.iter().position(|a| a == "-f").unwrap();
+        assert!(args[f_idx + 1].contains("[vcodec^=avc1]+bestaudio[ext=m4a]"));
+        assert!(args.windows(2).any(|w| w == ["--concurrent-fragments", "4"]));
+
+        let o_idx = args.iter().position(|a| a == "-o").unwrap();
+        let tmpl = &args[o_idx + 1];
+        let actual = PathBuf::from(tmpl.replace("%(ext)s", "mp4"));
+        std::fs::write(&actual, b"yt-merged-bytes").unwrap();
+        Ok(YtdlpOutput {
+            stdout: format!("Upin & Ipin|@@|{}", actual.display()),
+            stderr: String::new(),
+        })
+    }));
+    let state = make_state(&tmp, runner, Arc::new(MockThreadsFetcher::ok("")));
+    let app = build_router(state);
+
+    let create_resp = app
+        .clone()
+        .oneshot(post_json(
+            "/jobs/download",
+            Some(TEST_API_KEY),
+            Some("10.8.0.7"),
+            json!({
+                "url": "https://youtu.be/X4OW-LJW7jk",
+                "quality": "1080",
+                "mode": "video"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::ACCEPTED);
+    let create_body = json_body(create_resp).await;
+    let job_id = create_body["jobId"].as_str().unwrap().to_string();
+    assert_eq!(create_body["status"], "queued");
+
+    let mut final_body = Value::Null;
+    for _ in 0..40 {
+        let poll_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&format!("/jobs/{job_id}"))
+                    .header("x-api-key", TEST_API_KEY)
+                    .header("x-forwarded-for", "10.8.0.7")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(poll_resp.status(), StatusCode::OK);
+        let body = json_body(poll_resp).await;
+        if body["status"] == "done" {
+            final_body = body;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    assert_eq!(final_body["status"], "done");
+    assert_eq!(final_body["result"]["status"], "tunnel");
+    let file_url = final_body["result"]["url"].as_str().unwrap().to_string();
+    assert!(file_url.starts_with("/files/") && file_url.ends_with(".mp4"));
+
+    let file_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(&file_url)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(file_resp.status(), StatusCode::OK);
+    let bytes = file_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(bytes.as_ref(), b"yt-merged-bytes");
+}
+
+#[tokio::test]
+async fn async_download_job_reports_error_and_rejects_unknown_job_ids() {
+    let tmp = TempDir::new().unwrap();
+    let runner = Arc::new(MockYtdlpRunner::returning_err(
+        "ERROR: Sign in to confirm you're not a bot",
+    ));
+    let state = make_state(&tmp, runner, Arc::new(MockThreadsFetcher::ok("")));
+    let app = build_router(state);
+
+    let create_resp = app
+        .clone()
+        .oneshot(post_json(
+            "/jobs/download",
+            Some(TEST_API_KEY),
+            Some("10.8.0.8"),
+            json!({
+                "url": "https://youtu.be/X4OW-LJW7jk",
+                "quality": "720",
+                "mode": "video"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::ACCEPTED);
+    let job_id = json_body(create_resp).await["jobId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut err_body = Value::Null;
+    for _ in 0..40 {
+        let poll_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&format!("/jobs/{job_id}"))
+                    .header("x-api-key", TEST_API_KEY)
+                    .header("x-forwarded-for", "10.8.0.8")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = json_body(poll_resp).await;
+        if body["status"] == "error" {
+            err_body = body;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    assert_eq!(err_body["status"], "error");
+    assert_eq!(err_body["errorType"], "bot-challenge");
+
+    for bad_id in ["not-a-valid-id", "00000000000000000000000000000000"] {
+        let not_found = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&format!("/jobs/{bad_id}"))
+                    .header("x-api-key", TEST_API_KEY)
+                    .header("x-forwarded-for", "10.8.0.8")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+    }
 }

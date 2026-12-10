@@ -5,8 +5,9 @@ pub const THREADS_MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const THREADS_TIMEOUT_SECS: u64 = 10;
 pub const INFO_RATE_LIMIT: (usize, u64) = (40, 60);
 pub const DOWNLOAD_RATE_LIMIT: (usize, u64) = (20, 60);
+pub const JOBS_POLL_RATE_LIMIT: (usize, u64) = (180, 60);
 pub const YTDLP_INFO_TIMEOUT_SECS: u64 = 60;
-pub const YTDLP_DOWNLOAD_TIMEOUT_SECS: u64 = 180;
+pub const YTDLP_DOWNLOAD_TIMEOUT_SECS: u64 = 300;
 pub const YTDLP_VERSION_TIMEOUT_SECS: u64 = 5;
 
 #[derive(Debug, Clone)]

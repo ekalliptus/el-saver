@@ -18,13 +18,15 @@ use uuid::Uuid;
 
 use crate::cache::InfoCache;
 use crate::config::{
-    DOWNLOAD_RATE_LIMIT, INFO_RATE_LIMIT, YTDLP_DOWNLOAD_TIMEOUT_SECS, YTDLP_INFO_TIMEOUT_SECS,
+    DOWNLOAD_RATE_LIMIT, INFO_RATE_LIMIT, JOBS_POLL_RATE_LIMIT, YTDLP_DOWNLOAD_TIMEOUT_SECS,
+    YTDLP_INFO_TIMEOUT_SECS,
 };
-use crate::errors::{busy_response, error_response, simple_error};
+use crate::errors::{busy_response, classify_error, error_response, simple_error};
 use crate::instagram::{
     extract_instagram_post, instagram_info_response, is_instagram_post_url,
     is_instagram_share_url, resolve_instagram_share_url, InstagramFetcher,
 };
+use crate::jobs::DownloadJobStore;
 use crate::media::{
     build_info_response, content_type_for_served_file, cookie_platform, download_response,
     is_manifest_stream_url, prepare_cookie_args, sanitize_title,
@@ -33,8 +35,11 @@ use crate::security::{
     extract_client_ip, resolve_served_file, validate_source_url, verify_api_key, DnsResolver,
     RateLimiter,
 };
-use crate::threads::{extract_threads, is_threads_url, threads_info_response, ThreadsFetcher};
+use crate::threads::{
+    extract_threads_with_cookies, is_threads_url, threads_info_response, ThreadsFetcher,
+};
 use crate::ytdlp::YtdlpRunner;
+use url::Url;
 
 const HEALTH_CACHE_TTL: Duration = Duration::from_secs(300);
 const FILES_RATE_LIMIT: (usize, u64) = (120, 60);
@@ -56,6 +61,7 @@ pub struct AppState {
     pub info_semaphore: Arc<Semaphore>,
     pub download_semaphore: Arc<Semaphore>,
     pub info_cache: InfoCache,
+    pub jobs: DownloadJobStore,
     pub health_cache: RwLock<Option<(Instant, CachedHealth)>>,
 }
 
@@ -131,25 +137,54 @@ fn warn_ytdlp_failure(endpoint: &str, err: &str) {
     tracing::warn!("yt-dlp {endpoint} failed: {preview}");
 }
 
-async fn resolve_share_target(state: &AppState, raw_url: &str) -> Result<String, Response> {
+fn warn_threads_failure(endpoint: &str, err: &str) {
+    let preview: String = err.chars().take(200).collect();
+    tracing::warn!("threads {endpoint} failed: {preview}");
+}
+
+fn normalize_threads_scheme(raw_url: &str) -> String {
+    if is_threads_url(raw_url) {
+        if let Ok(mut parsed) = Url::parse(raw_url) {
+            if parsed.scheme() == "http" {
+                let _ = parsed.set_scheme("https");
+                return parsed.to_string();
+            }
+        }
+    }
+    raw_url.to_string()
+}
+
+fn resolve_threads_error_type(err: &str) -> &'static str {
+    let kind = classify_error(err);
+    if kind == "extractor-error" {
+        "temporarily-unavailable"
+    } else {
+        kind
+    }
+}
+
+async fn resolve_share_target_result(state: &AppState, raw_url: &str) -> Result<String, String> {
     if !is_instagram_share_url(raw_url) {
         return Ok(raw_url.to_string());
     }
-    match resolve_instagram_share_url(
+    resolve_instagram_share_url(
         raw_url,
         &state.config.cookie_dir,
         state.dns.as_ref(),
         state.instagram.as_ref(),
     )
     .await
-    {
-        Ok(resolved) => Ok(resolved),
-        Err(err) => {
-            let preview: String = err.chars().take(200).collect();
-            tracing::warn!("instagram share resolve failed: {preview}");
-            Err(error_response(err, None))
-        }
-    }
+    .map_err(|err| {
+        let preview: String = err.chars().take(200).collect();
+        tracing::warn!("instagram share resolve failed: {preview}");
+        err
+    })
+}
+
+async fn resolve_share_target(state: &AppState, raw_url: &str) -> Result<String, Response> {
+    resolve_share_target_result(state, raw_url)
+        .await
+        .map_err(|err| error_response(err, None))
 }
 
 pub async fn get_info(
@@ -232,13 +267,23 @@ async fn get_info_inner(
     };
 
     if is_threads_url(&target_url) {
-        return match extract_threads(&target_url, state.dns.as_ref(), state.threads.as_ref()).await
+        let normalized_url = normalize_threads_scheme(&target_url);
+        return match extract_threads_with_cookies(
+            &normalized_url,
+            &state.config.cookie_dir,
+            state.dns.as_ref(),
+            state.threads.as_ref(),
+        )
+        .await
         {
             Ok(post) => {
                 let body = cache_info(threads_info_response(&post));
                 ((StatusCode::OK, Json(body)).into_response(), "threads")
             }
-            Err(err) => (error_response(err, Some("temporarily-unavailable")), "error"),
+            Err(err) => {
+                warn_threads_failure("/info", &err);
+                (error_response(&err, Some(resolve_threads_error_type(&err))), "error")
+            }
         };
     }
 
@@ -374,93 +419,139 @@ async fn get_download_inner(
         Err(resp) => return (resp, "share-error"),
     };
 
-    if is_threads_url(&target_url) {
-        let post = match extract_threads(&target_url, state.dns.as_ref(), state.threads.as_ref())
-            .await
-        {
-            Ok(p) => p,
-            Err(err) => return (error_response(err, Some("temporarily-unavailable")), "error"),
-        };
+    match execute_download_core(&state, &target_url, &quality, &mode).await {
+        Ok((body, source_tag)) => ((StatusCode::OK, Json(body)).into_response(), source_tag),
+        Err((err, kind)) => (error_response(err, kind), "error"),
+    }
+}
+
+async fn execute_download_core(
+    state: &AppState,
+    target_url: &str,
+    quality: &str,
+    mode: &str,
+) -> Result<(Value, &'static str), (String, Option<&'static str>)> {
+    if is_threads_url(target_url) {
         let selected = quality.trim_end_matches(['p', 'P']);
         let index: Option<usize> = if !selected.is_empty()
+            && selected.len() <= 2
             && selected.chars().all(|c| c.is_ascii_digit())
-            && selected != "720"
         {
             selected.parse::<usize>().ok().and_then(|n| n.checked_sub(1))
         } else {
             Some(0)
         };
+
+        if let Some(cached) = state.info_cache.get(target_url) {
+            if cached.get("experimentalExtractor").and_then(Value::as_str) == Some("threads-public")
+            {
+                if let Some(formats) = cached.get("formats").and_then(Value::as_array) {
+                    if !formats.is_empty() {
+                        let Some(item) = index.and_then(|i| formats.get(i)) else {
+                            return Err(("Threads media unavailable".to_string(), Some("unavailable")));
+                        };
+                        if let Some(item_url) = item.get("url").and_then(Value::as_str) {
+                            let raw_title = cached
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Threads post");
+                            let safe_title = sanitize_title(raw_title, "Threads post");
+                            let ext = item
+                                .get("extension")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(".mp4");
+                            let filename = format!("{safe_title}{ext}");
+                            return Ok((
+                                download_response(
+                                    "redirect",
+                                    item_url,
+                                    &safe_title,
+                                    &filename,
+                                    &state.config.public_base_url,
+                                ),
+                                "threads-cache",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let normalized_url = normalize_threads_scheme(target_url);
+        let post = extract_threads_with_cookies(
+            &normalized_url,
+            &state.config.cookie_dir,
+            state.dns.as_ref(),
+            state.threads.as_ref(),
+        )
+        .await
+        .map_err(|err| {
+            warn_threads_failure("/download", &err);
+            let kind = resolve_threads_error_type(&err);
+            (err, Some(kind))
+        })?;
         let Some(item) = index.and_then(|i| post.media.get(i)) else {
-            return (error_response("Threads media unavailable", Some("unavailable")), "error");
+            return Err(("Threads media unavailable".to_string(), Some("unavailable")));
         };
         let safe_title = sanitize_title(&post.title, "Threads post");
         let filename = format!("{safe_title}{}", item.extension);
-        return (
-            (
-                StatusCode::OK,
-                Json(download_response(
-                    "redirect",
-                    &item.url,
-                    &safe_title,
-                    &filename,
-                    &state.config.public_base_url,
-                )),
-            )
-                .into_response(),
+        return Ok((
+            download_response(
+                "redirect",
+                &item.url,
+                &safe_title,
+                &filename,
+                &state.config.public_base_url,
+            ),
             "threads",
-        );
+        ));
     }
 
     if mode == "audio" {
-        return match download_audio(&state, &target_url).await {
-            Ok(body) => ((StatusCode::OK, Json(body)).into_response(), "ytdlp-audio"),
-            Err(err) => {
+        return download_audio(state, target_url)
+            .await
+            .map(|body| (body, "ytdlp-audio"))
+            .map_err(|err| {
                 warn_ytdlp_failure("/download", &err);
-                (error_response(err, None), "error")
-            }
-        };
+                (err, None)
+            });
     }
 
     let height = quality.trim_end_matches(['p', 'P']).to_string();
-    if is_instagram_post_url(&target_url)
+    if is_instagram_post_url(target_url)
         && (1..=2).contains(&height.len())
         && height.chars().all(|c| c.is_ascii_digit())
     {
         let Some(index) = height.parse::<usize>().ok().and_then(|n| n.checked_sub(1)) else {
-            return (
-                error_response("Instagram media unavailable", Some("unavailable")),
-                "error",
-            );
+            return Err(("Instagram media unavailable".to_string(), Some("unavailable")));
         };
-        return match instagram_redirect_response(&state, &target_url, index).await {
-            Ok(body) => ((StatusCode::OK, Json(body)).into_response(), "instagram-ssr"),
-            Err(err) => {
+        return instagram_redirect_response(state, target_url, index)
+            .await
+            .map(|body| (body, "instagram-ssr"))
+            .map_err(|err| {
                 let kind = if err == "Instagram media unavailable" {
                     Some("unavailable")
                 } else {
                     None
                 };
-                (error_response(err, kind), "error")
-            }
-        };
+                (err, kind)
+            });
     }
 
     if !(3..=4).contains(&height.len()) || !height.chars().all(|c| c.is_ascii_digit()) {
-        return (
-            error_response(format!("Invalid quality: {}", quality), Some("unavailable")),
-            "error",
-        );
+        return Err((format!("Invalid quality: {}", quality), Some("unavailable")));
     }
 
     // YouTube CDN URLs are locked to the extractor IP; serve merged files via /files.
-    if cookie_platform(&target_url) == Some("youtube") {
-        return match download_merged(&state, &target_url, &height).await {
-            Ok(body) => ((StatusCode::OK, Json(body)).into_response(), "ytdlp-merged"),
-            Err(err) => {
+    if cookie_platform(target_url) == Some("youtube") {
+        return download_merged(state, target_url, &height)
+            .await
+            .map(|body| (body, "ytdlp-merged"))
+            .map_err(|err| {
                 warn_ytdlp_failure("/download", &err);
-                (error_response(err, None), "error")
-            }
-        };
+                (err, None)
+            });
     }
 
     let muxed_spec = format!("best[height<={height}][ext=mp4]/best[height<={height}]/best");
@@ -471,22 +562,22 @@ async fn get_download_inner(
         "--print".to_string(),
         "%(urls)s|@@|%(title)s|@@|%(ext)s".to_string(),
     ];
-    let _cookie_guard = prepare_cookie_args(&target_url, &state.config.cookie_dir);
+    let _cookie_guard = prepare_cookie_args(target_url, &state.config.cookie_dir);
     args.extend(_cookie_guard.args.iter().cloned());
     args.push("--".to_string());
-    args.push(target_url.clone());
+    args.push(target_url.to_string());
 
     let out = match state.ytdlp.run(&args, YTDLP_INFO_TIMEOUT_SECS).await {
         Ok(out) => out,
         Err(err) => {
             warn_ytdlp_failure("/download", &err);
-            if is_instagram_post_url(&target_url) {
-                match instagram_redirect_response(&state, &target_url, 0).await {
-                    Ok(body) => return ((StatusCode::OK, Json(body)).into_response(), "instagram-ssr"),
-                    Err(fb_err) => return (error_response(fb_err, None), "error"),
-                }
+            if is_instagram_post_url(target_url) {
+                return instagram_redirect_response(state, target_url, 0)
+                    .await
+                    .map(|body| (body, "instagram-ssr"))
+                    .map_err(|fb_err| (fb_err, None));
             }
-            return (error_response(err, None), "error");
+            return Err((err, None));
         }
     };
 
@@ -508,38 +599,188 @@ async fn get_download_inner(
                 };
                 let title = sanitize_title(raw_title, "video");
                 let filename = format!("{title}.{ext}");
-                return (
-                    (
-                        StatusCode::OK,
-                        Json(download_response(
-                            "redirect",
-                            url,
-                            &title,
-                            &filename,
-                            &state.config.public_base_url,
-                        )),
-                    )
-                        .into_response(),
+                return Ok((
+                    download_response(
+                        "redirect",
+                        url,
+                        &title,
+                        &filename,
+                        &state.config.public_base_url,
+                    ),
                     "ytdlp-direct",
-                );
+                ));
             }
         }
     }
 
-    match download_merged(&state, &target_url, &height).await {
-        Ok(body) => ((StatusCode::OK, Json(body)).into_response(), "ytdlp-merged"),
+    match download_merged(state, target_url, &height).await {
+        Ok(body) => Ok((body, "ytdlp-merged")),
         Err(err) => {
             warn_ytdlp_failure("/download", &err);
-            if is_instagram_post_url(&target_url) {
-                match instagram_redirect_response(&state, &target_url, 0).await {
-                    Ok(body) => {
-                        return ((StatusCode::OK, Json(body)).into_response(), "instagram-ssr");
-                    }
-                    Err(fb_err) => return (error_response(fb_err, None), "error"),
-                }
+            if is_instagram_post_url(target_url) {
+                return instagram_redirect_response(state, target_url, 0)
+                    .await
+                    .map(|body| (body, "instagram-ssr"))
+                    .map_err(|fb_err| (fb_err, None));
             }
-            (error_response(err, None), "error")
+            Err((err, None))
         }
+    }
+}
+
+pub async fn create_download_job(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Json(req): Json<VideoRequest>,
+) -> Response {
+    if let Err(resp) = check_api_key(&headers, &state) {
+        return resp;
+    }
+    if let Err(resp) = check_rate_limit(
+        &headers,
+        connect_info,
+        &state,
+        "download",
+        DOWNLOAD_RATE_LIMIT.0,
+        DOWNLOAD_RATE_LIMIT.1,
+    ) {
+        return resp;
+    }
+
+    let raw_url = req.url.trim().to_string();
+    let quality = req.quality.trim().to_string();
+    let mode = req.mode.trim().to_string();
+
+    if let Err(err) = validate_source_url(&raw_url, state.dns.as_ref()).await {
+        return error_response(err, None);
+    }
+
+    let Ok(job_id) = state.jobs.create_job() else {
+        return busy_response();
+    };
+
+    let host_log = target_host_for_log(&raw_url);
+    let state_bg = state.clone();
+    let job_id_bg = job_id.clone();
+
+    tokio::spawn(async move {
+        let started = Instant::now();
+        let wait_secs = state_bg.config.queue_wait_timeout_secs.max(60);
+        let _permit = match acquire_slot(&state_bg.download_semaphore, wait_secs).await {
+            Ok(p) => p,
+            Err(_) => {
+                state_bg.jobs.set_error(
+                    &job_id_bg,
+                    "Server sedang sibuk memproses unduhan lain, coba lagi sebentar".to_string(),
+                    "temporarily-unavailable".to_string(),
+                );
+                tracing::info!(
+                    endpoint = "/jobs/download",
+                    job_id = %job_id_bg,
+                    status = 503,
+                    latency_ms = started.elapsed().as_millis() as u64,
+                    host = %host_log,
+                    mode = %mode,
+                    quality = %quality,
+                    source = "busy",
+                    "async download job finished"
+                );
+                return;
+            }
+        };
+
+        state_bg.jobs.set_processing(&job_id_bg);
+
+        let target_url = match resolve_share_target_result(&state_bg, &raw_url).await {
+            Ok(url) => url,
+            Err(err) => {
+                let truncated: String = err.chars().take(500).collect();
+                let kind = classify_error(&truncated).to_string();
+                state_bg.jobs.set_error(&job_id_bg, truncated, kind);
+                tracing::info!(
+                    endpoint = "/jobs/download",
+                    job_id = %job_id_bg,
+                    status = 500,
+                    latency_ms = started.elapsed().as_millis() as u64,
+                    host = %host_log,
+                    mode = %mode,
+                    quality = %quality,
+                    source = "share-error",
+                    "async download job finished"
+                );
+                return;
+            }
+        };
+
+        match execute_download_core(&state_bg, &target_url, &quality, &mode).await {
+            Ok((body, source_tag)) => {
+                state_bg.jobs.set_done(&job_id_bg, body);
+                tracing::info!(
+                    endpoint = "/jobs/download",
+                    job_id = %job_id_bg,
+                    status = 200,
+                    latency_ms = started.elapsed().as_millis() as u64,
+                    host = %host_log,
+                    mode = %mode,
+                    quality = %quality,
+                    source = source_tag,
+                    "async download job finished"
+                );
+            }
+            Err((err, kind_opt)) => {
+                let truncated: String = err.chars().take(500).collect();
+                let resolved_kind = kind_opt.unwrap_or_else(|| classify_error(&truncated));
+                state_bg
+                    .jobs
+                    .set_error(&job_id_bg, truncated, resolved_kind.to_string());
+                tracing::info!(
+                    endpoint = "/jobs/download",
+                    job_id = %job_id_bg,
+                    status = 500,
+                    latency_ms = started.elapsed().as_millis() as u64,
+                    host = %host_log,
+                    mode = %mode,
+                    quality = %quality,
+                    source = "error",
+                    "async download job finished"
+                );
+            }
+        }
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "jobId": job_id,
+            "status": "queued",
+        })),
+    )
+        .into_response()
+}
+
+pub async fn get_download_job(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    AxumPath(job_id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = check_api_key(&headers, &state) {
+        return resp;
+    }
+    if let Err(resp) = check_rate_limit(
+        &headers,
+        connect_info,
+        &state,
+        "jobs-poll",
+        JOBS_POLL_RATE_LIMIT.0,
+        JOBS_POLL_RATE_LIMIT.1,
+    ) {
+        return resp;
+    }
+    match state.jobs.get_json(&job_id) {
+        Some(body) => (StatusCode::OK, Json(body)).into_response(),
+        None => simple_error(StatusCode::NOT_FOUND, "Job not found"),
     }
 }
 
@@ -730,12 +971,16 @@ async fn download_and_serve(
 }
 
 async fn download_merged(state: &AppState, url: &str, height: &str) -> Result<Value, String> {
-    let format_spec = format!("bestvideo[height<={height}]+bestaudio/best[height<={height}]/best");
+    let format_spec = format!(
+        "bestvideo[height<={height}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={height}]+bestaudio/best[height<={height}]/best"
+    );
     let args = vec![
         "-f".to_string(),
         format_spec,
         "--merge-output-format".to_string(),
         "mp4".to_string(),
+        "--concurrent-fragments".to_string(),
+        "4".to_string(),
     ];
     download_and_serve(
         state,
@@ -758,6 +1003,8 @@ async fn download_audio(state: &AppState, url: &str) -> Result<Value, String> {
         "mp3".to_string(),
         "--audio-quality".to_string(),
         "0".to_string(),
+        "--concurrent-fragments".to_string(),
+        "4".to_string(),
     ];
     download_and_serve(
         state,

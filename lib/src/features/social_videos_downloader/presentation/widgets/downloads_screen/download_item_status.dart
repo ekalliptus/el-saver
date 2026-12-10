@@ -30,7 +30,9 @@ class DownloadItemStatus extends StatelessWidget {
         // Listen for other download state changes
         return current is DownloaderSaveVideoSuccess ||
             current is DownloaderSaveVideoFailure ||
-            current is DownloaderSaveVideoLoading;
+            current is DownloaderSaveVideoLoading ||
+            current is DownloaderVideoPaused ||
+            current is DownloadHistoryLoaded;
       },
       builder: (context, state) {
         // Get the latest item from the bloc
@@ -106,30 +108,42 @@ class DownloadItemStatus extends StatelessWidget {
   Widget _buildStatusWidget(BuildContext context, DownloadItem currentItem) {
     switch (currentItem.status) {
       case DownloadStatus.downloading:
+        final isPreparing = currentItem.progress <= 0;
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                VideoStatusWidget(
-                  label: AppStrings.downloading,
-                  icon: Icons.cloud_download,
-                  color: AppColors.primaryColor,
-                ),
-                Text(
-                  "${currentItem.progress.toInt()}%",
-                  style: const TextStyle(
-                    fontSize: 12,
-                    color: AppColors.primaryColor,
-                    fontWeight: FontWeight.w600,
+                Flexible(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: VideoStatusWidget(
+                      label: isPreparing
+                          ? AppStrings.preparingMedia
+                          : AppStrings.downloading,
+                      icon: isPreparing
+                          ? Icons.hourglass_top_rounded
+                          : Icons.cloud_download,
+                      color: AppColors.primaryColor,
+                    ),
                   ),
                 ),
+                if (!isPreparing)
+                  Text(
+                    "${currentItem.progress.toInt()}%",
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: AppColors.primaryColor,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
               ],
             ),
             const SizedBox(height: 8),
             LinearProgressIndicator(
-              value: currentItem.progress / 100,
+              value: isPreparing ? null : currentItem.progress / 100,
               backgroundColor: AppColors.primaryColor.withOpacity(0.1),
               valueColor:
                   const AlwaysStoppedAnimation<Color>(AppColors.primaryColor),

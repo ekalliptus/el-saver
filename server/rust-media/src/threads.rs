@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -10,16 +11,37 @@ use serde_json::{json, Value};
 use url::Url;
 
 use crate::config::{THREADS_MAX_BYTES, THREADS_TIMEOUT_SECS};
+use crate::instagram::read_netscape_cookie_header;
 use crate::media::{extension_from_url, media_metadata};
 use crate::security::{validate_source_url, DnsResolver};
 
 pub const THREADS_HOSTS: &[&str] = &[
     "threads.net",
     "www.threads.net",
+    "m.threads.net",
     "threads.com",
     "www.threads.com",
+    "m.threads.com",
 ];
 const INVALID_THREADS_URL_MSG: &str = "Only public HTTPS Threads URLs are supported";
+
+fn is_reserved_threads_segment(seg: &str) -> bool {
+    matches!(
+        seg,
+        "login"
+            | "accounts"
+            | "intent"
+            | "ajax"
+            | "api"
+            | "graphql"
+            | "settings"
+            | "search"
+            | "activity"
+            | "explore"
+            | "privacy"
+            | "terms"
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadsMediaItem {
@@ -57,10 +79,12 @@ pub async fn validate_threads_url(raw_url: &str, dns: &dyn DnsResolver) -> Resul
         .map(|h| h.to_lowercase())
         .unwrap_or_default();
     let parts: Vec<&str> = parsed.path().split('/').filter(|p| !p.is_empty()).collect();
+    let first_lower = parts.first().map(|s| s.to_lowercase()).unwrap_or_default();
     let is_post = (parts.len() >= 3
-        && parts[0].starts_with('@')
-        && matches!(parts[1], "post" | "t"))
-        || (parts.len() >= 2 && parts[0] == "t");
+        && matches!(parts[1], "post" | "t")
+        && !parts[2].is_empty()
+        && !is_reserved_threads_segment(&first_lower))
+        || (parts.len() >= 2 && matches!(parts[0], "t" | "post" | "share") && !parts[1].is_empty());
 
     if parsed.scheme() != "https"
         || !THREADS_HOSTS.contains(&host.as_str())
@@ -77,10 +101,15 @@ pub async fn validate_threads_url(raw_url: &str, dns: &dyn DnsResolver) -> Resul
 pub fn extract_threads_shortcode(raw_url: &str) -> Option<String> {
     let parsed = Url::parse(raw_url).ok()?;
     let parts: Vec<&str> = parsed.path().split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() >= 3 && parts[0].starts_with('@') && matches!(parts[1], "post" | "t") {
+    let first_lower = parts.first().map(|s| s.to_lowercase()).unwrap_or_default();
+    if parts.len() >= 3
+        && matches!(parts[1], "post" | "t")
+        && !parts[2].is_empty()
+        && !is_reserved_threads_segment(&first_lower)
+    {
         return Some(parts[2].to_string());
     }
-    if parts.len() >= 2 && parts[0] == "t" {
+    if parts.len() >= 2 && matches!(parts[0], "t" | "post") && !parts[1].is_empty() {
         return Some(parts[1].to_string());
     }
     None
@@ -280,7 +309,10 @@ pub fn parse_threads_html_for_code(document: &str, target_code: Option<&str>) ->
 
     let mut target_caption: Option<String> = None;
     let mut owned_candidates: Vec<(String, &'static str)> = Vec::new();
-    if let Some(code) = target_code {
+    let effective_code = target_code
+        .map(str::to_string)
+        .or_else(|| meta.get("og:url").and_then(|u| extract_threads_shortcode(u)));
+    if let Some(code) = effective_code.as_deref() {
         for parsed_json in &json_scripts {
             if let Some(node) = find_threads_post_node(parsed_json, code) {
                 let (media, caption) = extract_target_post_media(node);
@@ -395,6 +427,15 @@ pub fn threads_info_response(post: &ThreadsPost) -> Value {
 #[async_trait]
 pub trait ThreadsFetcher: Send + Sync {
     async fn fetch_html(&self, url: &str, dns: &dyn DnsResolver) -> Result<String, String>;
+
+    async fn fetch_html_with_cookies(
+        &self,
+        url: &str,
+        _cookie_header: Option<&str>,
+        dns: &dyn DnsResolver,
+    ) -> Result<String, String> {
+        self.fetch_html(url, dns).await
+    }
 }
 
 pub struct HttpThreadsFetcher {
@@ -419,16 +460,22 @@ impl HttpThreadsFetcher {
             .map_err(|_| INVALID_THREADS_URL_MSG.to_string())?;
         Ok(resolved.to_string())
     }
-}
 
-#[async_trait]
-impl ThreadsFetcher for HttpThreadsFetcher {
-    async fn fetch_html(&self, url: &str, dns: &dyn DnsResolver) -> Result<String, String> {
+    async fn fetch_html_inner(
+        &self,
+        url: &str,
+        cookie_header: Option<&str>,
+        dns: &dyn DnsResolver,
+    ) -> Result<String, String> {
         let mut current = validate_threads_url(url, dns).await?;
         const MAX_REDIRECTS: usize = 5;
 
         for _ in 0..=MAX_REDIRECTS {
-            let mut resp = self
+            let attach_cookies = current
+                .host_str()
+                .map(|h| THREADS_HOSTS.contains(&h.to_lowercase().as_str()))
+                .unwrap_or(false);
+            let mut req = self
                 .client
                 .get(current.clone())
                 .header(
@@ -442,10 +489,15 @@ impl ThreadsFetcher for HttpThreadsFetcher {
                 .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
                 .header("Sec-Fetch-Mode", "navigate")
                 .header("Sec-Fetch-Dest", "document")
-                .header("Sec-Fetch-Site", "none")
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
+                .header("Sec-Fetch-Site", "none");
+
+            if attach_cookies {
+                if let Some(cookies) = cookie_header.filter(|c| !c.is_empty()) {
+                    req = req.header(reqwest::header::COOKIE, cookies);
+                }
+            }
+
+            let mut resp = req.send().await.map_err(|e| e.to_string())?;
 
             let status = resp.status();
             if status.is_redirection() {
@@ -455,10 +507,31 @@ impl ThreadsFetcher for HttpThreadsFetcher {
                     .and_then(|v| v.to_str().ok())
                     .ok_or_else(|| "Redirect without Location".to_string())?;
                 let next_str = Self::validate_redirect_target(loc, &current)?;
-                current = validate_threads_url(&next_str, dns).await?;
+                let mut next_parsed =
+                    Url::parse(&next_str).map_err(|_| INVALID_THREADS_URL_MSG.to_string())?;
+                let lower_path = next_parsed.path().to_lowercase();
+                if lower_path.starts_with("/login")
+                    || lower_path.contains("/accounts/login")
+                    || lower_path.contains("/challenge")
+                {
+                    return Err("Threads login required".to_string());
+                }
+                if next_parsed.scheme() == "http" {
+                    let is_threads_host = next_parsed
+                        .host_str()
+                        .map(|h| THREADS_HOSTS.contains(&h.to_lowercase().as_str()))
+                        .unwrap_or(false);
+                    if is_threads_host {
+                        let _ = next_parsed.set_scheme("https");
+                    }
+                }
+                current = validate_threads_url(next_parsed.as_str(), dns).await?;
                 continue;
             }
 
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                return Err("HTTP Error 429: Too Many Requests".to_string());
+            }
             if status != StatusCode::OK {
                 return Err(format!("HTTP Error {}", status.as_u16()));
             }
@@ -484,6 +557,43 @@ impl ThreadsFetcher for HttpThreadsFetcher {
     }
 }
 
+#[async_trait]
+impl ThreadsFetcher for HttpThreadsFetcher {
+    async fn fetch_html(&self, url: &str, dns: &dyn DnsResolver) -> Result<String, String> {
+        self.fetch_html_inner(url, None, dns).await
+    }
+
+    async fn fetch_html_with_cookies(
+        &self,
+        url: &str,
+        cookie_header: Option<&str>,
+        dns: &dyn DnsResolver,
+    ) -> Result<String, String> {
+        self.fetch_html_inner(url, cookie_header, dns).await
+    }
+}
+
+async fn attempt_extract_threads(
+    url: &str,
+    cookie_header: Option<&str>,
+    dns: &dyn DnsResolver,
+    fetcher: &dyn ThreadsFetcher,
+) -> Result<ThreadsPost, String> {
+    let html = fetcher
+        .fetch_html_with_cookies(url, cookie_header, dns)
+        .await?;
+    let target_code = extract_threads_shortcode(url);
+    let parsed = parse_threads_html_for_code(&html, target_code.as_deref());
+    if parsed.media.is_empty() {
+        let lower_html = html.to_lowercase();
+        if lower_html.contains("login_required") || lower_html.contains("checkpoint_required") {
+            return Err("Threads login required".to_string());
+        }
+        return Err("No public Threads media found".to_string());
+    }
+    Ok(parsed)
+}
+
 pub async fn extract_threads(
     url: &str,
     dns: &dyn DnsResolver,
@@ -491,13 +601,44 @@ pub async fn extract_threads(
 ) -> Result<ThreadsPost, String> {
     let inner = async {
         validate_threads_url(url, dns).await?;
-        let html = fetcher.fetch_html(url, dns).await?;
-        let target_code = extract_threads_shortcode(url);
-        let parsed = parse_threads_html_for_code(&html, target_code.as_deref());
-        if parsed.media.is_empty() {
-            return Err("No public Threads media found".to_string());
+        attempt_extract_threads(url, None, dns, fetcher).await
+    };
+
+    inner
+        .await
+        .map_err(|err| format!("Threads temporarily unavailable: {err}"))
+}
+
+/// Extract a Threads post, retrying once with Instagram session cookies when public HTML yields no media.
+pub async fn extract_threads_with_cookies(
+    url: &str,
+    cookie_dir: &Path,
+    dns: &dyn DnsResolver,
+    fetcher: &dyn ThreadsFetcher,
+) -> Result<ThreadsPost, String> {
+    let inner = async {
+        validate_threads_url(url, dns).await?;
+        match attempt_extract_threads(url, None, dns, fetcher).await {
+            Ok(post) => Ok(post),
+            Err(first_err) => {
+                let should_retry_with_cookies = first_err == "No public Threads media found"
+                    || first_err == "Threads login required"
+                    || first_err.contains("HTTP Error 401")
+                    || first_err.contains("HTTP Error 403");
+                if should_retry_with_cookies {
+                    if let Some(cookies) =
+                        read_netscape_cookie_header(&cookie_dir.join("instagram.txt"))
+                    {
+                        if let Ok(post) =
+                            attempt_extract_threads(url, Some(&cookies), dns, fetcher).await
+                        {
+                            return Ok(post);
+                        }
+                    }
+                }
+                Err(first_err)
+            }
         }
-        Ok(parsed)
     };
 
     inner

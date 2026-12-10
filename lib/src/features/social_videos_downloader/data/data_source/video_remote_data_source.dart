@@ -19,9 +19,10 @@ abstract class VideoBaseRemoteDataSource {
   Future<VideoModel> getVideo(String videoLink);
 
   /// Resolve an audio-only (MP3) download URL for [videoLink] on demand.
-  Future<String> getAudioUrl(String videoLink);
+  Future<String> getAudioUrl(String videoLink, {CancelToken? cancelToken});
 
-  Future<ResolvedMedia> resolveMedia(String sourceUrl, VideoLink option);
+  Future<ResolvedMedia> resolveMedia(String sourceUrl, VideoLink option,
+      {CancelToken? cancelToken});
 
   Future<String> saveVideo({
     required String videoLink,
@@ -33,8 +34,12 @@ abstract class VideoBaseRemoteDataSource {
 
 class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
   final DioHelper dioHelper;
+  final Duration pollInterval;
 
-  TiktokVideoRemoteDataSource({required this.dioHelper});
+  TiktokVideoRemoteDataSource({
+    required this.dioHelper,
+    this.pollInterval = const Duration(seconds: 2),
+  });
 
   @override
   Future<VideoModel> getVideo(String videoLink) async {
@@ -213,6 +218,11 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
       // YouTube: yt-dlp /info gives real qualities; cobalt as backup.
       return [ytSequential, ...cobalt];
     }
+    if (_isThreadsUrl(url)) {
+      // Threads: Cobalt rejects these with link.invalid; hit Rust's
+      // threads-public extractor via yt-dlp /info first.
+      return [ytSequential, ...cobalt];
+    }
     if (_isLoginGatedUrl(url)) {
       // Stories / private content: Cobalt returns link.invalid, only yt-dlp
       // with synced cookies can extract these. Try yt-dlp first.
@@ -259,6 +269,15 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
     return lower.contains("youtube.com") ||
         lower.contains("youtu.be") ||
         lower.contains("youtube-nocookie.com");
+  }
+
+  bool _isThreadsUrl(String url) {
+    final host = Uri.tryParse(url)?.host.toLowerCase();
+    if (host == null || host.isEmpty) return false;
+    return host == 'threads.net' ||
+        host.endsWith('.threads.net') ||
+        host == 'threads.com' ||
+        host.endsWith('.threads.com');
   }
 
   /// Login-gated content (stories, private posts) that Cobalt can't fetch —
@@ -350,33 +369,23 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
     throw Exception(AppStrings.serverCannotProcessVideo);
   }
 
-  /// Resolve an audio-only (MP3) URL via the yt-dlp API. yt-dlp (with the deno
-  /// EJS solver) reliably extracts audio where Cobalt's audio tunnel does not.
+  /// Resolve an audio-only (MP3) URL via the yt-dlp async job queue.
   @override
-  Future<String> getAudioUrl(String videoLink) async {
+  Future<String> getAudioUrl(String videoLink, {CancelToken? cancelToken}) async {
     final baseUrl = ApiConfig.ytdlpApiUrl;
-    final response = await _postYtdlp(
-      path: "/download",
-      baseUrl: baseUrl,
-      customHeaders: {
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "X-Api-Key": ApiConfig.ytdlpApiKey,
-      },
-      connectTimeout: const Duration(seconds: ApiConfig.ytdlpConnectTimeoutSeconds),
-      receiveTimeout: const Duration(seconds: 210),
-      data: {"url": videoLink, "mode": "audio"},
+    final data = await _downloadViaYtdlpJob(
+      payload: {"url": videoLink, "mode": "audio"},
+      cancelToken: cancelToken,
     );
-    final data = response.data as Map<String, dynamic>?;
-    final status = data?["status"] as String?;
+    final status = data["status"] as String?;
     if (status == "tunnel" || status == "redirect") {
-      var url = data?["url"] as String? ?? "";
+      var url = data["url"] as String? ?? "";
       if (url.isNotEmpty) {
         if (url.startsWith("/")) url = "$baseUrl$url"; // served file
         return url;
       }
     }
-    throw Exception(data?["detail"]?.toString() ?? AppStrings.failedToExtractAudio);
+    throw Exception(data["detail"]?.toString() ?? AppStrings.failedToExtractAudio);
   }
 
   /// HEAD check tunnel URL to verify it will return actual data
@@ -443,6 +452,50 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
         lower.contains("v.douyin.com");
   }
 
+  Never _throwClassifiedYtdlpBodyError(
+    Map<dynamic, dynamic> body, {
+    required String targetUrl,
+    int? statusCode,
+  }) {
+    final platform = DownloadItem.detectPlatform(targetUrl);
+    final detail = body['detail']?.toString() ?? '';
+    if (statusCode == 429 || DownloadErrorClassifier.isRateLimited(detail)) {
+      throw TooManyRequestsFailure(
+        message: AppStrings.rateLimitedMessage(
+            DownloadItem.platformNameOf(platform)),
+      );
+    }
+    // Trust the server's own classification: a substring guess on the
+    // client misses half the auth-required variants and never opens the cookie login flow.
+    if (body['errorType']?.toString() == 'auth-required') {
+      throw AuthRequiredFailure(
+        platform: platform,
+        sourceCode: 'ytdlp',
+        message: detail,
+      );
+    }
+    if (body['errorType']?.toString() == 'bot-challenge') {
+      throw Exception(AppStrings.serverBotChallengeError);
+    }
+    if (detail.trim().isNotEmpty) {
+      final detailText = detail.trim();
+      final lowerDetail = detailText.toLowerCase();
+      final safeDetail = detailText.length <= 140 &&
+          !lowerDetail.contains('<html') &&
+          !lowerDetail.contains('<!doctype') &&
+          !lowerDetail.contains('stack trace') &&
+          !lowerDetail.contains('traceback');
+      if (statusCode != null &&
+          safeDetail &&
+          !lowerDetail.contains('http') &&
+          !lowerDetail.contains('only public http(s) urls are supported')) {
+        throw Exception('$detailText (HTTP $statusCode)');
+      }
+      throw Exception(detailText);
+    }
+    throw Exception(AppStrings.failedToPrepareMedia);
+  }
+
   Future<Response> _postYtdlp({
     required String path,
     required String baseUrl,
@@ -450,6 +503,7 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
     required Duration connectTimeout,
     required Duration receiveTimeout,
     required Map<String, dynamic> data,
+    bool rethrowNotFound = false,
   }) async {
     try {
       return await dioHelper.post(
@@ -461,9 +515,13 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
         data: data,
       );
     } on DioException catch (error) {
+      final status = error.response?.statusCode;
+      if (rethrowNotFound && status == 404) {
+        rethrow;
+      }
       final targetUrl = data['url']?.toString() ?? '';
       final platform = DownloadItem.detectPlatform(targetUrl);
-      if (error.response?.statusCode == 429) {
+      if (status == 429) {
         throw TooManyRequestsFailure(
           message: AppStrings.rateLimitedMessage(
               DownloadItem.platformNameOf(platform)),
@@ -471,46 +529,184 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
       }
       final body = error.response?.data;
       if (body is Map) {
-        final detail = body['detail']?.toString() ?? '';
-        if (DownloadErrorClassifier.isRateLimited(detail)) {
+        _throwClassifiedYtdlpBodyError(
+          body,
+          targetUrl: targetUrl,
+          statusCode: status,
+        );
+      }
+      rethrow;
+    }
+  }
+
+  Future<Map<String, dynamic>> _downloadViaYtdlpJob({
+    required Map<String, dynamic> payload,
+    CancelToken? cancelToken,
+    Duration maxWait = const Duration(seconds: 310),
+  }) async {
+    if (cancelToken?.isCancelled == true) {
+      throw DioException.requestCancelled(
+        requestOptions: RequestOptions(path: '/jobs/download'),
+        reason: 'Cancelled',
+      );
+    }
+
+    final baseUrl = ApiConfig.ytdlpApiUrl;
+    final targetUrl = payload['url']?.toString() ?? '';
+    const postHeaders = {
+      'Accept': 'application/json',
+      'Content-Type': 'application/json',
+      'X-Api-Key': ApiConfig.ytdlpApiKey,
+    };
+
+    Response startResp;
+    try {
+      startResp = await _postYtdlp(
+        path: '/jobs/download',
+        baseUrl: baseUrl,
+        customHeaders: postHeaders,
+        connectTimeout:
+            const Duration(seconds: ApiConfig.ytdlpConnectTimeoutSeconds),
+        receiveTimeout: const Duration(seconds: 20),
+        data: payload,
+        rethrowNotFound: true,
+      );
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 404) {
+        // Older worker without /jobs/download: fall back to synchronous /download.
+        final legacyResp = await _postYtdlp(
+          path: '/download',
+          baseUrl: baseUrl,
+          customHeaders: postHeaders,
+          connectTimeout:
+              const Duration(seconds: ApiConfig.ytdlpConnectTimeoutSeconds),
+          receiveTimeout: const Duration(seconds: 210),
+          data: payload,
+        );
+        final legacyData = legacyResp.data;
+        if (legacyData is Map) {
+          return Map<String, dynamic>.from(legacyData);
+        }
+        throw Exception(AppStrings.failedToPrepareMedia);
+      }
+      rethrow;
+    }
+
+    if (cancelToken?.isCancelled == true) {
+      throw DioException.requestCancelled(
+        requestOptions: RequestOptions(path: '/jobs/download'),
+        reason: 'Cancelled',
+      );
+    }
+
+    final startData = startResp.data is Map
+        ? Map<String, dynamic>.from(startResp.data as Map)
+        : null;
+    if (startData == null) {
+      throw Exception(AppStrings.failedToPrepareMedia);
+    }
+    if (startData['status'] == 'done' && startData['result'] is Map) {
+      return Map<String, dynamic>.from(startData['result'] as Map);
+    }
+    final jobId = startData['jobId']?.toString() ?? '';
+    if (jobId.isEmpty) {
+      throw Exception(
+          startData['detail']?.toString() ?? AppStrings.failedToPrepareMedia);
+    }
+
+    final deadline = DateTime.now().add(maxWait);
+    var consecutivePollErrors = 0;
+
+    while (true) {
+      if (cancelToken?.isCancelled == true) {
+        throw DioException.requestCancelled(
+          requestOptions: RequestOptions(path: '/jobs/$jobId'),
+          reason: 'Cancelled',
+        );
+      }
+      if (DateTime.now().isAfter(deadline)) {
+        throw Exception(AppStrings.serverTimeoutError);
+      }
+
+      if (cancelToken != null) {
+        await Future.any<void>([
+          Future<void>.delayed(pollInterval),
+          cancelToken.whenCancel.then((_) {}),
+        ]);
+      } else {
+        await Future<void>.delayed(pollInterval);
+      }
+
+      if (cancelToken?.isCancelled == true) {
+        throw DioException.requestCancelled(
+          requestOptions: RequestOptions(path: '/jobs/$jobId'),
+          reason: 'Cancelled',
+        );
+      }
+
+      Response pollResp;
+      try {
+        pollResp = await dioHelper.get(
+          path: '/jobs/$jobId',
+          baseUrl: baseUrl,
+          customHeaders: const {
+            'Accept': 'application/json',
+            'X-Api-Key': ApiConfig.ytdlpApiKey,
+          },
+        );
+      } on DioException catch (e) {
+        final status = e.response?.statusCode;
+        if (status == 429) {
+          final platform = DownloadItem.detectPlatform(targetUrl);
           throw TooManyRequestsFailure(
             message: AppStrings.rateLimitedMessage(
                 DownloadItem.platformNameOf(platform)),
           );
         }
-        // Trust the server's own classification: a substring guess on the
-        // client misses half the auth-required variants (private video,
-        // members-only, ...) and never opens the cookie login flow.
-        if (body['errorType']?.toString() == 'auth-required') {
-          throw AuthRequiredFailure(
-            platform: platform,
-            sourceCode: 'ytdlp',
-            message: detail,
-          );
+        if (status == 401 || status == 403 || status == 404) {
+          rethrow;
         }
-        if (body['errorType']?.toString() == 'bot-challenge') {
-          throw Exception(AppStrings.serverBotChallengeError);
-        }
-        if (body['detail'] != null) {
-          final detailText = body['detail'].toString().trim();
-          final status = error.response?.statusCode;
-          final lowerDetail = detailText.toLowerCase();
-          final safeDetail = detailText.length <= 140 &&
-              !lowerDetail.contains('<html') &&
-              !lowerDetail.contains('<!doctype') &&
-              !lowerDetail.contains('stack trace') &&
-              !lowerDetail.contains('traceback');
-          if (status != null &&
-              safeDetail &&
-              detailText.isNotEmpty &&
-              !lowerDetail.contains('http') &&
-              !lowerDetail.contains('only public http(s) urls are supported')) {
-            throw Exception('$detailText (HTTP $status)');
-          }
-          throw Exception(detailText);
-        }
+        consecutivePollErrors++;
+        if (consecutivePollErrors >= 3) rethrow;
+        continue;
       }
-      rethrow;
+
+      final pollCode = pollResp.statusCode ?? 200;
+      final pollMap = pollResp.data is Map
+          ? Map<String, dynamic>.from(pollResp.data as Map)
+          : null;
+
+      if (pollCode == 429) {
+        final platform = DownloadItem.detectPlatform(targetUrl);
+        throw TooManyRequestsFailure(
+          message: AppStrings.rateLimitedMessage(
+              DownloadItem.platformNameOf(platform)),
+        );
+      }
+      if (pollCode == 401 || pollCode == 403 || pollCode == 404) {
+        throw DioException(
+          requestOptions: RequestOptions(path: '/jobs/$jobId'),
+          type: DioExceptionType.badResponse,
+          response: pollResp,
+        );
+      }
+      if (pollCode >= 500 || pollMap == null) {
+        consecutivePollErrors++;
+        if (consecutivePollErrors >= 3) {
+          throw Exception(
+              pollMap?['detail']?.toString() ?? AppStrings.failedToPrepareMedia);
+        }
+        continue;
+      }
+
+      consecutivePollErrors = 0;
+      final jobStatus = pollMap['status']?.toString();
+      if (jobStatus == 'done' && pollMap['result'] is Map) {
+        return Map<String, dynamic>.from(pollMap['result'] as Map);
+      }
+      if (jobStatus == 'error') {
+        _throwClassifiedYtdlpBodyError(pollMap, targetUrl: targetUrl);
+      }
     }
   }
 
@@ -537,7 +733,8 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
   }
 
   @override
-  Future<ResolvedMedia> resolveMedia(String sourceUrl, VideoLink option) async {
+  Future<ResolvedMedia> resolveMedia(String sourceUrl, VideoLink option,
+      {CancelToken? cancelToken}) async {
     if (!option.isDeferred && option.link.isNotEmpty) {
       return ResolvedMedia(
         url: option.link,
@@ -547,27 +744,17 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
       );
     }
     final baseUrl = ApiConfig.ytdlpApiUrl;
-    final response = await _postYtdlp(
-      path: "/download",
-      baseUrl: baseUrl,
-      customHeaders: {
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "X-Api-Key": ApiConfig.ytdlpApiKey,
-      },
-      connectTimeout: const Duration(seconds: ApiConfig.ytdlpConnectTimeoutSeconds),
-      receiveTimeout: const Duration(seconds: 210),
-      data: {
+    final data = await _downloadViaYtdlpJob(
+      payload: {
         "url": sourceUrl,
         "quality": option.height?.toString() ?? ApiConfig.videoQuality,
         "mode": option.mode,
       },
+      cancelToken: cancelToken,
     );
-    final data = response.data as Map<String, dynamic>?;
-    if (data == null ||
-        (data["status"] != "redirect" && data["status"] != "tunnel")) {
+    if (data["status"] != "redirect" && data["status"] != "tunnel") {
       throw Exception(
-          data?["detail"]?.toString() ?? AppStrings.failedToPrepareMedia);
+          data["detail"]?.toString() ?? AppStrings.failedToPrepareMedia);
     }
     var url = data["url"]?.toString() ?? '';
     if (url.startsWith('/')) url = '$baseUrl$url';
