@@ -2,6 +2,7 @@ pub mod cache;
 pub mod config;
 pub mod errors;
 pub mod handlers;
+pub mod instagram;
 pub mod media;
 pub mod security;
 pub mod threads;

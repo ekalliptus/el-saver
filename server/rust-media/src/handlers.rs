@@ -21,6 +21,9 @@ use crate::config::{
     DOWNLOAD_RATE_LIMIT, INFO_RATE_LIMIT, YTDLP_DOWNLOAD_TIMEOUT_SECS, YTDLP_INFO_TIMEOUT_SECS,
 };
 use crate::errors::{busy_response, error_response, simple_error};
+use crate::instagram::{
+    extract_instagram_post, instagram_info_response, is_instagram_post_url, InstagramFetcher,
+};
 use crate::media::{
     build_info_response, content_type_for_served_file, cookie_args, cookie_platform,
     download_response, is_manifest_stream_url, sanitize_title,
@@ -48,6 +51,7 @@ pub struct AppState {
     pub dns: Arc<dyn DnsResolver>,
     pub ytdlp: Arc<dyn YtdlpRunner>,
     pub threads: Arc<dyn ThreadsFetcher>,
+    pub instagram: Arc<dyn InstagramFetcher>,
     pub info_semaphore: Arc<Semaphore>,
     pub download_semaphore: Arc<Semaphore>,
     pub info_cache: InfoCache,
@@ -169,7 +173,28 @@ pub async fn get_info(
 
     let out = match state.ytdlp.run(&args, YTDLP_INFO_TIMEOUT_SECS).await {
         Ok(out) => out,
-        Err(err) => return error_response(err, None),
+        Err(err) => {
+            let preview: String = err.chars().take(200).collect();
+            tracing::warn!("yt-dlp /info failed: {preview}");
+            if is_instagram_post_url(&req.url) {
+                match extract_instagram_post(
+                    &req.url,
+                    &state.config.cookie_dir,
+                    state.dns.as_ref(),
+                    state.instagram.as_ref(),
+                )
+                .await
+                {
+                    Ok(post) => {
+                        let body = instagram_info_response(&post);
+                        state.info_cache.insert(req.url, body.clone());
+                        return (StatusCode::OK, Json(body)).into_response();
+                    }
+                    Err(fb_err) => return error_response(fb_err, None),
+                }
+            }
+            return error_response(err, None);
+        }
     };
 
     let data: Value = match serde_json::from_str(&out.stdout) {
@@ -178,6 +203,25 @@ pub async fn get_info(
     };
 
     let body = build_info_response(&data);
+    let formats_empty = body
+        .get("formats")
+        .and_then(Value::as_array)
+        .map(|a| a.is_empty())
+        .unwrap_or(true);
+    if formats_empty && is_instagram_post_url(&req.url) {
+        if let Ok(post) = extract_instagram_post(
+            &req.url,
+            &state.config.cookie_dir,
+            state.dns.as_ref(),
+            state.instagram.as_ref(),
+        )
+        .await
+        {
+            let fb_body = instagram_info_response(&post);
+            state.info_cache.insert(req.url, fb_body.clone());
+            return (StatusCode::OK, Json(fb_body)).into_response();
+        }
+    }
     state.info_cache.insert(req.url, body.clone());
     (StatusCode::OK, Json(body)).into_response()
 }
@@ -257,6 +301,26 @@ pub async fn get_download(
     }
 
     let height = req.quality.trim().trim_end_matches(['p', 'P']).to_string();
+    if is_instagram_post_url(&req.url)
+        && (1..=2).contains(&height.len())
+        && height.chars().all(|c| c.is_ascii_digit())
+    {
+        let Some(index) = height.parse::<usize>().ok().and_then(|n| n.checked_sub(1)) else {
+            return error_response("Instagram media unavailable", Some("unavailable"));
+        };
+        return match instagram_redirect_response(&state, &req.url, index).await {
+            Ok(body) => (StatusCode::OK, Json(body)).into_response(),
+            Err(err) => {
+                let kind = if err == "Instagram media unavailable" {
+                    Some("unavailable")
+                } else {
+                    None
+                };
+                error_response(err, kind)
+            }
+        };
+    }
+
     if !(3..=4).contains(&height.len()) || !height.chars().all(|c| c.is_ascii_digit()) {
         return error_response(format!("Invalid quality: {}", req.quality), Some("unavailable"));
     }
@@ -283,7 +347,15 @@ pub async fn get_download(
 
     let out = match state.ytdlp.run(&args, YTDLP_INFO_TIMEOUT_SECS).await {
         Ok(out) => out,
-        Err(err) => return error_response(err, None),
+        Err(err) => {
+            if is_instagram_post_url(&req.url) {
+                match instagram_redirect_response(&state, &req.url, 0).await {
+                    Ok(body) => return (StatusCode::OK, Json(body)).into_response(),
+                    Err(fb_err) => return error_response(fb_err, None),
+                }
+            }
+            return error_response(err, None);
+        }
     };
 
     let trimmed = out.stdout.trim();
@@ -321,8 +393,43 @@ pub async fn get_download(
 
     match download_merged(&state, &req.url, &height).await {
         Ok(body) => (StatusCode::OK, Json(body)).into_response(),
-        Err(err) => error_response(err, None),
+        Err(err) => {
+            if is_instagram_post_url(&req.url) {
+                match instagram_redirect_response(&state, &req.url, 0).await {
+                    Ok(body) => return (StatusCode::OK, Json(body)).into_response(),
+                    Err(fb_err) => return error_response(fb_err, None),
+                }
+            }
+            error_response(err, None)
+        }
     }
+}
+
+async fn instagram_redirect_response(
+    state: &AppState,
+    url: &str,
+    index: usize,
+) -> Result<Value, String> {
+    let post = extract_instagram_post(
+        url,
+        &state.config.cookie_dir,
+        state.dns.as_ref(),
+        state.instagram.as_ref(),
+    )
+    .await?;
+    let item = post
+        .media
+        .get(index)
+        .ok_or_else(|| "Instagram media unavailable".to_string())?;
+    let safe_title = sanitize_title(&post.title, "Instagram Post");
+    let filename = format!("{safe_title}{}", item.extension);
+    Ok(download_response(
+        "redirect",
+        &item.url,
+        &safe_title,
+        &filename,
+        &state.config.public_base_url,
+    ))
 }
 
 async fn cleanup_token_files(download_dir: &Path, token: &str) {

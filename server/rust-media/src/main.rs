@@ -10,6 +10,7 @@ use el_saver_media::build_router;
 use el_saver_media::cache::InfoCache;
 use el_saver_media::config::AppConfig;
 use el_saver_media::handlers::AppState;
+use el_saver_media::instagram::HttpInstagramFetcher;
 use el_saver_media::security::{sweep_expired_downloads, RateLimiter, SystemDnsResolver};
 use el_saver_media::threads::HttpThreadsFetcher;
 use el_saver_media::ytdlp::SubprocessYtdlpRunner;
@@ -54,6 +55,7 @@ async fn main() {
         dns: Arc::new(SystemDnsResolver),
         ytdlp: Arc::new(SubprocessYtdlpRunner::new(ytdlp_bin)),
         threads: Arc::new(HttpThreadsFetcher::default()),
+        instagram: Arc::new(HttpInstagramFetcher::default()),
     });
 
     if !download_ttl.is_zero() {

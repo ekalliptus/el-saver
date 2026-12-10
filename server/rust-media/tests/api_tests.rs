@@ -20,6 +20,7 @@ use el_saver_media::cache::InfoCache;
 use el_saver_media::config::AppConfig;
 use el_saver_media::errors::classify_error;
 use el_saver_media::handlers::AppState;
+use el_saver_media::instagram::InstagramFetcher;
 use el_saver_media::media::{
     build_info_response, cookie_args, cookie_platform, download_response, is_manifest_stream_url,
     sanitize_title,
@@ -159,10 +160,48 @@ impl ThreadsFetcher for MockThreadsFetcher {
     }
 }
 
-fn make_state(
+struct MockInstagramFetcher {
+    result: Result<String, String>,
+    seen_cookies: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+impl MockInstagramFetcher {
+    fn ok(html: &str) -> Self {
+        Self {
+            result: Ok(html.to_string()),
+            seen_cookies: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn err(msg: &str) -> Self {
+        Self {
+            result: Err(msg.to_string()),
+            seen_cookies: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+#[async_trait]
+impl InstagramFetcher for MockInstagramFetcher {
+    async fn fetch_html(
+        &self,
+        _url: &str,
+        cookie_header: Option<&str>,
+        _dns: &dyn DnsResolver,
+    ) -> Result<String, String> {
+        self.seen_cookies
+            .lock()
+            .unwrap()
+            .push(cookie_header.map(|s| s.to_string()));
+        self.result.clone()
+    }
+}
+
+fn make_state_with_instagram(
     temp_dir: &TempDir,
     ytdlp: Arc<dyn YtdlpRunner>,
     threads: Arc<dyn ThreadsFetcher>,
+    instagram: Arc<dyn InstagramFetcher>,
 ) -> Arc<AppState> {
     let download_dir = temp_dir.path().join("downloads");
     let cookie_dir = temp_dir.path().join("cookies");
@@ -188,11 +227,25 @@ fn make_state(
         dns: Arc::new(MockDnsResolver::global_only()),
         ytdlp,
         threads,
+        instagram,
         info_semaphore: Arc::new(Semaphore::new(8)),
         download_semaphore: Arc::new(Semaphore::new(4)),
         info_cache: InfoCache::new(Duration::from_secs(120), 64),
         health_cache: RwLock::new(None),
     })
+}
+
+fn make_state(
+    temp_dir: &TempDir,
+    ytdlp: Arc<dyn YtdlpRunner>,
+    threads: Arc<dyn ThreadsFetcher>,
+) -> Arc<AppState> {
+    make_state_with_instagram(
+        temp_dir,
+        ytdlp,
+        threads,
+        Arc::new(MockInstagramFetcher::err("mock instagram error")),
+    )
 }
 
 async fn json_body(response: axum::response::Response) -> Value {
@@ -1440,4 +1493,107 @@ async fn health_caches_tool_checks_and_cors_restricts_origin() {
     }
 
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn instagram_info_and_download_fall_back_to_ssr_with_netscape_cookies() {
+    let tmp = TempDir::new().unwrap();
+    let html = r#"
+    <html><head><title>Instagram</title></head><body>
+    <script type="application/json">{"data":{"code":"BsOGulcndj-","caption":{"text":"Sample IG carousel"},"carousel_media":[{"video_versions":[{"width":720,"height":1280,"url":"https://scontent.cdninstagram.com/reel1.mp4"}]},{"image_versions2":{"candidates":[{"width":1080,"height":1080,"url":"https://scontent.cdninstagram.com/photo2.jpg"}]}}]}}</script>
+    </body></html>"#;
+
+    let ig_fetcher = Arc::new(MockInstagramFetcher::ok(html));
+    let seen_cookies = ig_fetcher.seen_cookies.clone();
+
+    let state = make_state_with_instagram(
+        &tmp,
+        Arc::new(MockYtdlpRunner::returning_err(
+            "ERROR: [Instagram] BsOGulcndj-: No video formats found!",
+        )),
+        Arc::new(MockThreadsFetcher::ok("")),
+        ig_fetcher,
+    );
+    std::fs::write(
+        state.config.cookie_dir.join("instagram.txt"),
+        "# Netscape HTTP Cookie File\n.instagram.com\tTRUE\t/\tTRUE\t1900000000\tsessionid\tsess99\n.instagram.com\tTRUE\t/\tTRUE\t1900000000\tds_user_id\t12345\n",
+    )
+    .unwrap();
+
+    let app = build_router(state);
+
+    let info_resp = app
+        .clone()
+        .oneshot(post_json(
+            "/info",
+            Some(TEST_API_KEY),
+            Some("10.8.0.1"),
+            json!({"url": "https://www.instagram.com/p/BsOGulcndj-/"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(info_resp.status(), StatusCode::OK);
+    let info_body = json_body(info_resp).await;
+    assert_eq!(info_body["experimentalExtractor"], "instagram-ssr");
+    assert_eq!(info_body["formats"][0]["mediaKind"], "video");
+    assert_eq!(info_body["formats"][1]["mediaKind"], "image");
+
+    let recorded = seen_cookies.lock().unwrap().clone();
+    assert_eq!(recorded, vec![Some("sessionid=sess99; ds_user_id=12345".to_string())]);
+
+    let dl_indexed = app
+        .clone()
+        .oneshot(post_json(
+            "/download",
+            Some(TEST_API_KEY),
+            Some("10.8.0.1"),
+            json!({"url": "https://www.instagram.com/p/BsOGulcndj-/", "quality": "2"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(dl_indexed.status(), StatusCode::OK);
+    let body2 = json_body(dl_indexed).await;
+    assert_eq!(body2["status"], "redirect");
+    assert_eq!(body2["url"], "https://scontent.cdninstagram.com/photo2.jpg");
+    assert_eq!(body2["extension"], ".jpg");
+
+    let dl_default = app
+        .oneshot(post_json(
+            "/download",
+            Some(TEST_API_KEY),
+            Some("10.8.0.1"),
+            json!({"url": "https://www.instagram.com/p/BsOGulcndj-/", "quality": "1080"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(dl_default.status(), StatusCode::OK);
+    let body_default = json_body(dl_default).await;
+    assert_eq!(body_default["status"], "redirect");
+    assert_eq!(body_default["url"], "https://scontent.cdninstagram.com/reel1.mp4");
+    assert_eq!(body_default["extension"], ".mp4");
+}
+
+#[tokio::test]
+async fn instagram_ssr_login_gate_maps_to_auth_required() {
+    let tmp = TempDir::new().unwrap();
+    let state = make_state_with_instagram(
+        &tmp,
+        Arc::new(MockYtdlpRunner::returning_err("HTTP Error 400: Bad Request")),
+        Arc::new(MockThreadsFetcher::ok("")),
+        Arc::new(MockInstagramFetcher::ok("<html><body>login_required</body></html>")),
+    );
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(post_json(
+            "/info",
+            Some(TEST_API_KEY),
+            Some("10.8.0.1"),
+            json!({"url": "https://www.instagram.com/reel/Private1234/"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = json_body(resp).await;
+    assert_eq!(body["errorType"], "auth-required");
 }
