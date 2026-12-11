@@ -27,7 +27,7 @@ pub fn cookie_platform(raw_url: &str) -> Option<&'static str> {
         (&["instagram.com", "instagr.am", "threads.net", "threads.com"], "instagram"),
         (&["twitter.com", "x.com"], "twitter"),
         (&["facebook.com", "fb.watch", "fb.com"], "facebook"),
-        (&["bilibili.tv", "biliintl.com", "b23.tv"], "bilibili"),
+        (&["bilibili.tv", "biliintl.com", "bili.im", "b23.tv", "bilibili.com"], "bilibili"),
         (&["tiktok.com"], "tiktok"),
     ];
     for (domains, platform) in routes {

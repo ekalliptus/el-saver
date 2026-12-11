@@ -239,13 +239,18 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
       // threads-public extractor via yt-dlp /info first.
       return [ytSequential, ...cobalt];
     }
+    if (_isBilibiliUrl(url)) {
+      // Bilibili / Bstation (including bili.im shortlinks): Rust /info resolves
+      // shortlinks and exposes real title, thumbnail, and quality choices.
+      return [ytSequential, ...cobalt];
+    }
     if (_isLoginGatedUrl(url)) {
       // Stories / private content: Cobalt returns link.invalid, only yt-dlp
       // with synced cookies can extract these. Try yt-dlp first.
       return [ytSequential, ...cobalt];
     }
-    // Instagram/Threads/Twitter/X/Facebook/Bilibili.tv: cobalt (with synced
-    // cookies) first, then yt-dlp. Primary = first cobalt instance.
+    // Instagram/Twitter/X/Facebook: cobalt (with synced cookies) first,
+    // then yt-dlp. Primary = first cobalt instance.
     return [...cobalt, ytSequential];
   }
 
@@ -294,6 +299,19 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
         host.endsWith('.threads.net') ||
         host == 'threads.com' ||
         host.endsWith('.threads.com');
+  }
+
+  bool _isBilibiliUrl(String url) {
+    final host = Uri.tryParse(url.trim())?.host.toLowerCase();
+    if (host == null || host.isEmpty) return false;
+    const domains = [
+      'bilibili.tv',
+      'biliintl.com',
+      'bili.im',
+      'b23.tv',
+      'bilibili.com',
+    ];
+    return domains.any((d) => host == d || host.endsWith('.$d'));
   }
 
   /// Login-gated content (stories, private posts) that Cobalt can't fetch —

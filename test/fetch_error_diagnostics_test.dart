@@ -566,4 +566,58 @@ void main() {
       ),
     );
   });
+
+  test('bilibili shortlinks route directly to Rust /info before Cobalt', () async {
+    final calls = <String>[];
+    final ds = TiktokVideoRemoteDataSource(
+      dioHelper: _FakeDioHelper(({required path, baseUrl, data}) async {
+        calls.add('$baseUrl$path');
+        if (baseUrl == ApiConfig.ytdlpApiUrl && path == '/info') {
+          return Response<dynamic>(
+            requestOptions: RequestOptions(path: path),
+            statusCode: 200,
+            data: {
+              'status': 'ok',
+              'title': 'Spider-Man Bstation',
+              'thumbnail': 'https://pic.bstarstatic.com/thumb.jpg',
+              'formats': [
+                {
+                  'height': 532,
+                  'ext': 'mp4',
+                  'quality': '532p',
+                  'filesize': 299894289,
+                  'extension': '.mp4',
+                  'mediaKind': 'video',
+                },
+                {
+                  'height': 356,
+                  'ext': 'mp4',
+                  'quality': '356p',
+                  'filesize': 194638755,
+                  'extension': '.mp4',
+                  'mediaKind': 'video',
+                },
+              ],
+              'audio': {
+                'quality': 'Audio (MP3)',
+                'ext': 'mp3',
+                'height': 0,
+                'filesize': null,
+                'mode': 'audio',
+                'extension': '.mp3',
+                'mediaKind': 'audio',
+              },
+            },
+          );
+        }
+        throw StateError('Unexpected request to $baseUrl$path');
+      }),
+    );
+
+    final model = await ds.getVideo('https://bili.im/NbJJu0u');
+    expect(model.success, isTrue);
+    expect(model.title, 'Spider-Man Bstation');
+    expect(model.videoLinks.length, 3);
+    expect(calls, ['${ApiConfig.ytdlpApiUrl}/info']);
+  });
 }

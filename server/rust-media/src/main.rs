@@ -6,6 +6,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{RwLock, Semaphore};
 use tracing::{error, info};
 
+use el_saver_media::bilibili::HttpBilibiliResolver;
 use el_saver_media::build_router;
 use el_saver_media::cache::InfoCache;
 use el_saver_media::config::AppConfig;
@@ -63,6 +64,7 @@ async fn main() {
         youtube_info: Arc::new(HttpYoutubeInfoFetcher::default()),
         threads: Arc::new(HttpThreadsFetcher::default()),
         instagram: Arc::new(HttpInstagramFetcher::default()),
+        bilibili: Arc::new(HttpBilibiliResolver::default()),
     });
 
     if !download_ttl.is_zero() {

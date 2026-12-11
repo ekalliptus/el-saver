@@ -129,7 +129,13 @@ class DownloadItem extends Equatable {
     SocialPlatform.facebook: ['facebook.com', 'fb.watch', 'fb.com'],
     SocialPlatform.youtube: ['youtube.com', 'youtu.be', 'youtube-nocookie.com'],
     SocialPlatform.twitter: ['twitter.com', 'x.com', 't.co'],
-    SocialPlatform.bilibili: ['bilibili.tv', 'biliintl.com'],
+    SocialPlatform.bilibili: [
+      'bilibili.tv',
+      'biliintl.com',
+      'bili.im',
+      'b23.tv',
+      'bilibili.com',
+    ],
   };
 
   static String platformNameOf(SocialPlatform p) =>

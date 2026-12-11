@@ -1,3 +1,4 @@
+pub mod bilibili;
 pub mod cache;
 pub mod config;
 pub mod errors;

@@ -15,6 +15,7 @@ use tokio::sync::{RwLock, Semaphore};
 use tower::ServiceExt;
 use url::Url;
 
+use el_saver_media::bilibili::BilibiliResolver;
 use el_saver_media::build_router;
 use el_saver_media::cache::InfoCache;
 use el_saver_media::config::AppConfig;
@@ -253,12 +254,45 @@ impl YoutubeInfoFetcher for MockYoutubeInfoFetcher {
     }
 }
 
-fn make_state_with_all(
+struct MockBilibiliResolver {
+    result: Result<String, String>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl MockBilibiliResolver {
+    fn passthrough() -> Self {
+        Self {
+            result: Ok(String::new()),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn resolving(result: Result<String, String>) -> Self {
+        Self {
+            result,
+            calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+#[async_trait]
+impl BilibiliResolver for MockBilibiliResolver {
+    async fn resolve_short_url(&self, url: &str, _dns: &dyn DnsResolver) -> Result<String, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        match &self.result {
+            Ok(target) if target.is_empty() => Ok(url.to_string()),
+            other => other.clone(),
+        }
+    }
+}
+
+fn make_state_with_bilibili(
     temp_dir: &TempDir,
     ytdlp: Arc<dyn YtdlpRunner>,
     threads: Arc<dyn ThreadsFetcher>,
     instagram: Arc<dyn InstagramFetcher>,
     youtube_info: Arc<dyn YoutubeInfoFetcher>,
+    bilibili: Arc<dyn BilibiliResolver>,
 ) -> Arc<AppState> {
     let download_dir = temp_dir.path().join("downloads");
     let cookie_dir = temp_dir.path().join("cookies");
@@ -286,12 +320,30 @@ fn make_state_with_all(
         youtube_info,
         threads,
         instagram,
+        bilibili,
         info_semaphore: Arc::new(Semaphore::new(8)),
         download_semaphore: Arc::new(Semaphore::new(4)),
         info_cache: InfoCache::new(Duration::from_secs(120), 64),
         jobs: DownloadJobStore::new(),
         health_cache: RwLock::new(None),
     })
+}
+
+fn make_state_with_all(
+    temp_dir: &TempDir,
+    ytdlp: Arc<dyn YtdlpRunner>,
+    threads: Arc<dyn ThreadsFetcher>,
+    instagram: Arc<dyn InstagramFetcher>,
+    youtube_info: Arc<dyn YoutubeInfoFetcher>,
+) -> Arc<AppState> {
+    make_state_with_bilibili(
+        temp_dir,
+        ytdlp,
+        threads,
+        instagram,
+        youtube_info,
+        Arc::new(MockBilibiliResolver::passthrough()),
+    )
 }
 
 fn make_state_with_instagram(
@@ -466,6 +518,8 @@ fn routes_bilibili_global_tiktok_and_youtube_music() {
     let cases = [
         ("https://www.bilibili.tv/en/video/1", "bilibili"),
         ("https://biliintl.com/video/1", "bilibili"),
+        ("https://bili.im/NbJJu0u", "bilibili"),
+        ("https://www.bilibili.com/video/BV1xx411c7mD", "bilibili"),
         ("https://www.tiktok.com/@u/video/1", "tiktok"),
         ("https://music.youtube.com/watch?v=x", "youtube"),
     ];
@@ -2255,4 +2309,181 @@ async fn cached_dns_resolver_caches_lookup_within_ttl_and_keeps_ssrf_block() {
     assert!(validate_source_url("https://private.internal.test/a", &resolver)
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn bilibili_short_url_resolves_before_info_and_forces_merged_download() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = Arc::new(MockBilibiliResolver::resolving(Ok(
+        "https://www.bilibili.tv/en/video/4801896785779200?from=COPY".to_string(),
+    )));
+    let resolver_calls = resolver.calls.clone();
+
+    let runner = Arc::new(MockYtdlpRunner::from_fn(|args, _| {
+        if args.iter().any(|a| a == "-j") {
+            return Ok(YtdlpOutput {
+                stdout: json!({
+                    "title": "Spider-Man Bstation",
+                    "thumbnail": "https://pic.bstarstatic.com/thumb.jpg",
+                    "formats": [
+                        {"height": 532, "ext": "mp4", "vcodec": "hev1.1.6.L120.90", "acodec": "none", "filesize": 299894289},
+                        {"height": 0, "ext": "mp4", "vcodec": "none", "acodec": "mp4a.40.2", "filesize": 93669577}
+                    ]
+                })
+                .to_string(),
+                stderr: String::new(),
+            });
+        }
+        let out_idx = args.iter().position(|a| a == "-o").expect("-o arg present");
+        let target_path = args[out_idx + 1].replace("%(ext)s", "mp4");
+        std::fs::write(&target_path, b"\x00\x00\x00\x18ftypmp42bilibilidata").unwrap();
+        Ok(YtdlpOutput {
+            stdout: format!("Spider-Man Bstation|@@|{target_path}"),
+            stderr: String::new(),
+        })
+    }));
+    let runner_calls = runner.calls.clone();
+    let recorded_args = runner.recorded_args.clone();
+
+    let state = make_state_with_bilibili(
+        &tmp,
+        runner,
+        Arc::new(MockThreadsFetcher::ok("")),
+        Arc::new(MockInstagramFetcher::err("unused")),
+        Arc::new(MockYoutubeInfoFetcher::err("unused")),
+        resolver,
+    );
+    let app = build_router(state);
+
+    let info_resp = app
+        .clone()
+        .oneshot(post_json(
+            "/info",
+            Some(TEST_API_KEY),
+            Some("10.8.0.22"),
+            json!({"url": "https://bili.im/NbJJu0u"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(info_resp.status(), StatusCode::OK);
+    let info_body = json_body(info_resp).await;
+    assert_eq!(info_body["title"], "Spider-Man Bstation");
+    assert_eq!(info_body["formats"][0]["quality"], "532p");
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(runner_calls.load(Ordering::SeqCst), 1);
+
+    // Resolved URL hits the info_cache seeded by the shortlink extraction.
+    let cached_resp = app
+        .clone()
+        .oneshot(post_json(
+            "/info",
+            Some(TEST_API_KEY),
+            Some("10.8.0.22"),
+            json!({"url": "https://www.bilibili.tv/en/video/4801896785779200?from=COPY"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cached_resp.status(), StatusCode::OK);
+    assert_eq!(runner_calls.load(Ordering::SeqCst), 1);
+
+    let dl_resp = app
+        .oneshot(post_json(
+            "/download",
+            Some(TEST_API_KEY),
+            Some("10.8.0.22"),
+            json!({"url": "https://bili.im/NbJJu0u", "quality": "532", "mode": "video"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+    let dl_body = json_body(dl_resp).await;
+    assert_eq!(dl_body["status"], "tunnel");
+    assert!(dl_body["url"].as_str().unwrap().starts_with("/files/"));
+
+    let calls = recorded_args.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0].last().unwrap(),
+        "https://www.bilibili.tv/en/video/4801896785779200?from=COPY"
+    );
+    assert!(calls[1].iter().any(|a| a == "--merge-output-format"));
+    assert!(calls[1].iter().any(|a| a.contains("filesize<=?500M")));
+    assert_eq!(
+        calls[1].last().unwrap(),
+        "https://www.bilibili.tv/en/video/4801896785779200?from=COPY"
+    );
+}
+
+#[tokio::test]
+async fn bilibili_mobile_host_normalizes_to_www_before_ytdlp() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = Arc::new(MockBilibiliResolver::resolving(Err(
+        "should not call shortlink resolver".to_string(),
+    )));
+    let resolver_calls = resolver.calls.clone();
+    let runner = Arc::new(MockYtdlpRunner::returning_ok(
+        r#"{"title":"Mobile Bili","formats":[{"height":356,"ext":"mp4"}]}"#,
+    ));
+    let recorded_args = runner.recorded_args.clone();
+
+    let state = make_state_with_bilibili(
+        &tmp,
+        runner,
+        Arc::new(MockThreadsFetcher::ok("")),
+        Arc::new(MockInstagramFetcher::err("unused")),
+        Arc::new(MockYoutubeInfoFetcher::err("unused")),
+        resolver,
+    );
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(post_json(
+            "/info",
+            Some(TEST_API_KEY),
+            Some("10.8.0.23"),
+            json!({"url": "https://m.bilibili.tv/en/video/4801896785779200?from=COPY"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 0);
+
+    let calls = recorded_args.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].last().unwrap(),
+        "https://www.bilibili.tv/en/video/4801896785779200?from=COPY"
+    );
+}
+
+#[tokio::test]
+async fn bilibili_short_url_rejects_non_bilibili_redirect_target() {
+    let tmp = TempDir::new().unwrap();
+    let resolver = Arc::new(MockBilibiliResolver::resolving(Ok(
+        "https://evil.example/video".to_string(),
+    )));
+    let runner = Arc::new(MockYtdlpRunner::returning_ok("{}"));
+    let runner_calls = runner.calls.clone();
+
+    let state = make_state_with_bilibili(
+        &tmp,
+        runner,
+        Arc::new(MockThreadsFetcher::ok("")),
+        Arc::new(MockInstagramFetcher::err("unused")),
+        Arc::new(MockYoutubeInfoFetcher::err("unused")),
+        resolver,
+    );
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(post_json(
+            "/info",
+            Some(TEST_API_KEY),
+            Some("10.8.0.24"),
+            json!({"url": "https://bili.im/NbJJu0u"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(runner_calls.load(Ordering::SeqCst), 0);
 }

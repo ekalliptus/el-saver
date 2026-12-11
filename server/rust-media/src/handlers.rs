@@ -17,6 +17,9 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::cache::InfoCache;
+use crate::bilibili::{
+    is_bilibili_short_url, normalize_bilibili_url, resolve_bilibili_url, BilibiliResolver,
+};
 use crate::config::{
     DOWNLOAD_RATE_LIMIT, INFO_RATE_LIMIT, JOBS_POLL_RATE_LIMIT, YTDLP_DOWNLOAD_TIMEOUT_SECS,
     YTDLP_INFO_TIMEOUT_SECS,
@@ -60,6 +63,7 @@ pub struct AppState {
     pub youtube_info: Arc<dyn YoutubeInfoFetcher>,
     pub threads: Arc<dyn ThreadsFetcher>,
     pub instagram: Arc<dyn InstagramFetcher>,
+    pub bilibili: Arc<dyn BilibiliResolver>,
     pub info_semaphore: Arc<Semaphore>,
     pub download_semaphore: Arc<Semaphore>,
     pub info_cache: InfoCache,
@@ -208,21 +212,30 @@ fn resolve_threads_error_type(err: &str) -> &'static str {
 }
 
 async fn resolve_share_target_result(state: &AppState, raw_url: &str) -> Result<String, String> {
-    if !is_instagram_share_url(raw_url) {
-        return Ok(raw_url.to_string());
+    if is_instagram_share_url(raw_url) {
+        return resolve_instagram_share_url(
+            raw_url,
+            &state.config.cookie_dir,
+            state.dns.as_ref(),
+            state.instagram.as_ref(),
+        )
+        .await
+        .map_err(|err| {
+            let preview: String = err.chars().take(200).collect();
+            tracing::warn!("instagram share resolve failed: {preview}");
+            err
+        });
     }
-    resolve_instagram_share_url(
-        raw_url,
-        &state.config.cookie_dir,
-        state.dns.as_ref(),
-        state.instagram.as_ref(),
-    )
-    .await
-    .map_err(|err| {
-        let preview: String = err.chars().take(200).collect();
-        tracing::warn!("instagram share resolve failed: {preview}");
-        err
-    })
+    if is_bilibili_short_url(raw_url) || normalize_bilibili_url(raw_url) != raw_url {
+        return resolve_bilibili_url(raw_url, state.dns.as_ref(), state.bilibili.as_ref())
+            .await
+            .map_err(|err| {
+                let preview: String = err.chars().take(200).collect();
+                tracing::warn!("bilibili url resolve failed: {preview}");
+                err
+            });
+    }
+    Ok(raw_url.to_string())
 }
 
 async fn resolve_share_target(state: &AppState, raw_url: &str) -> Result<String, Response> {
@@ -612,8 +625,9 @@ async fn execute_download_core(
         return Err((format!("Invalid quality: {}", quality), Some("unavailable")));
     }
 
-    // YouTube CDN URLs are locked to the extractor IP; serve merged files via /files.
-    if cookie_platform(target_url) == Some("youtube") {
+    // YouTube CDN URLs are locked to the extractor IP and Bilibili Global serves separate
+    // DASH streams requiring a Referer header; merge and serve both via /files.
+    if matches!(cookie_platform(target_url), Some("youtube" | "bilibili")) {
         return download_merged(state, target_url, &height)
             .await
             .map(|body| (body, "ytdlp-merged"))
@@ -643,6 +657,15 @@ async fn execute_download_core(
     {
         Ok(out) => out,
         Err(err) => {
+            if err.to_lowercase().contains("requested format is not available") {
+                return download_merged(state, target_url, &height)
+                    .await
+                    .map(|body| (body, "ytdlp-merged"))
+                    .map_err(|fb_err| {
+                        warn_ytdlp_failure("/download", &fb_err);
+                        (fb_err, None)
+                    });
+            }
             warn_ytdlp_failure("/download", &err);
             if is_instagram_post_url(target_url) {
                 return instagram_redirect_response(state, target_url, 0)
@@ -1045,7 +1068,15 @@ async fn download_and_serve(
 
 async fn download_merged(state: &AppState, url: &str, height: &str) -> Result<Value, String> {
     let format_spec = format!(
-        "bestvideo[height<={height}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={height}]+bestaudio/best[height<={height}]/best"
+        "bestvideo[height={height}][vcodec^=avc1][filesize<=?500M]+bestaudio[ext=m4a][filesize<=?500M]/\
+         bestvideo[height={height}][vcodec^=avc1][filesize<=?500M]+bestaudio[acodec^=mp4a][filesize<=?500M]/\
+         bestvideo[height={height}][filesize<=?500M]+bestaudio[acodec^=mp4a][filesize<=?500M]/\
+         bestvideo[height={height}][filesize<=?500M]+bestaudio[filesize<=?500M]/\
+         bestvideo[height<={height}][vcodec^=avc1][filesize<=?500M]+bestaudio[ext=m4a][filesize<=?500M]/\
+         bestvideo[height<={height}][vcodec^=avc1][filesize<=?500M]+bestaudio[acodec^=mp4a][filesize<=?500M]/\
+         bestvideo[height<={height}][ext=mp4][filesize<=?500M]+bestaudio[ext=m4a][filesize<=?500M]/\
+         bestvideo[height<={height}][filesize<=?500M]+bestaudio[filesize<=?500M]/\
+         best[height<={height}][filesize<=?500M]/best[filesize<=?500M]"
     );
     let args = vec![
         "-f".to_string(),

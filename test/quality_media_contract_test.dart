@@ -103,6 +103,12 @@ void main() {
         SocialPlatform.bilibili);
     expect(DownloadItem.detectPlatform('https://biliintl.com/en/play/1/2'),
         SocialPlatform.bilibili);
+    expect(DownloadItem.detectPlatform('https://bili.im/NbJJu0u'),
+        SocialPlatform.bilibili);
+    expect(DownloadItem.detectPlatform('https://b23.tv/abc123'),
+        SocialPlatform.bilibili);
+    expect(DownloadItem.detectPlatform('https://www.bilibili.com/video/BV1xx411c7mD'),
+        SocialPlatform.bilibili);
     expect(DownloadItem.platformNameOf(SocialPlatform.bilibili),
         'Bilibili Global / Bstation');
   });
