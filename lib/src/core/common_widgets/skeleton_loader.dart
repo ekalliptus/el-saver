@@ -1,47 +1,84 @@
-// ignore_for_file: deprecated_member_use
-
 import 'package:flutter/material.dart';
 import '../utils/app_colors.dart';
+import '../utils/app_strings.dart';
 
-/// Lightweight shimmer skeleton (no external package). Wrap a placeholder
-/// layout to show an animated loading state while data is being fetched.
+/// Animated diagonal shimmer mask for loading placeholders, honoring system reduced motion.
 class Shimmer extends StatefulWidget {
   final Widget child;
-  const Shimmer({super.key, required this.child});
+  final Color baseColor;
+  final Color highlightColor;
+
+  const Shimmer({
+    super.key,
+    required this.child,
+    this.baseColor = const Color(0x47FFFFFF),
+    this.highlightColor = const Color(0xF2FFFFFF),
+  });
 
   @override
   State<Shimmer> createState() => _ShimmerState();
 }
 
 class _ShimmerState extends State<Shimmer> with SingleTickerProviderStateMixin {
-  late final AnimationController _c = AnimationController(
-      vsync: this, duration: const Duration(milliseconds: 1200))
-    ..repeat();
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1350),
+  );
+  bool _reducedMotion = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
+    if (disableAnimations == _reducedMotion &&
+        (disableAnimations || _controller.isAnimating)) {
+      return;
+    }
+    _reducedMotion = disableAnimations;
+    if (_reducedMotion) {
+      _controller.stop();
+    } else if (!_controller.isAnimating) {
+      _controller.repeat();
+    }
+  }
 
   @override
   void dispose() {
-    _c.dispose();
+    _controller.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    if (_reducedMotion) {
+      return ShaderMask(
+        blendMode: BlendMode.srcIn,
+        shaderCallback: (bounds) => LinearGradient(
+          colors: [widget.baseColor, widget.baseColor],
+        ).createShader(bounds),
+        child: widget.child,
+      );
+    }
+
     return AnimatedBuilder(
-      animation: _c,
+      animation: _controller,
       builder: (context, child) {
+        final t = Curves.easeInOut.transform(_controller.value);
         return ShaderMask(
-          blendMode: BlendMode.srcATop,
+          blendMode: BlendMode.srcIn,
           shaderCallback: (bounds) {
-            final dx = bounds.width * (_c.value * 2 - 1);
+            final dx = bounds.width * (t * 2.6 - 1.3);
             return LinearGradient(
-              begin: Alignment.centerLeft,
-              end: Alignment.centerRight,
-              colors: const [
-                Color(0x33FFFFFF),
-                Color(0xCCFFFFFF),
-                Color(0x33FFFFFF),
+              begin: const Alignment(-1.0, -0.35),
+              end: const Alignment(1.0, 0.35),
+              colors: [
+                widget.baseColor,
+                widget.baseColor,
+                widget.highlightColor,
+                widget.baseColor,
+                widget.baseColor,
               ],
-              stops: const [0.25, 0.5, 0.75],
+              stops: const [0.0, 0.30, 0.50, 0.70, 1.0],
               transform: _SlideGradient(dx),
             ).createShader(bounds);
           },
@@ -56,16 +93,18 @@ class _ShimmerState extends State<Shimmer> with SingleTickerProviderStateMixin {
 class _SlideGradient extends GradientTransform {
   final double dx;
   const _SlideGradient(this.dx);
+
   @override
   Matrix4 transform(Rect bounds, {TextDirection? textDirection}) =>
       Matrix4.translationValues(dx, 0, 0);
 }
 
-/// A single grey block used as a skeleton placeholder.
+/// Rounded placeholder block whose color is painted by an ancestor [Shimmer].
 class SkeletonBox extends StatelessWidget {
   final double? width;
   final double height;
   final double radius;
+
   const SkeletonBox({
     super.key,
     this.width,
@@ -79,15 +118,14 @@ class SkeletonBox extends StatelessWidget {
       width: width,
       height: height,
       decoration: BoxDecoration(
-        color: Colors.white.withOpacity(0.30),
+        color: AppColors.white,
         borderRadius: BorderRadius.circular(radius),
       ),
     );
   }
 }
 
-/// Skeleton that mimics the download bottom sheet (thumbnail + title +
-/// quality options) shown while fetching video info.
+/// Skeleton layout shown in the download bottom sheet while fetching media info.
 class DownloadSheetSkeleton extends StatelessWidget {
   const DownloadSheetSkeleton({super.key});
 
@@ -98,30 +136,54 @@ class DownloadSheetSkeleton extends StatelessWidget {
         color: AppColors.primaryColor,
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
-      padding: const EdgeInsets.all(16),
-      child: Shimmer(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: const [
-            Center(
-              child: SkeletonBox(width: 40, height: 4, radius: 2),
-            ),
-            SizedBox(height: 16),
-            SkeletonBox(height: 160, radius: 12), // thumbnail
-            SizedBox(height: 14),
-            SkeletonBox(width: 220, height: 16), // title
-            SizedBox(height: 8),
-            SkeletonBox(width: 140, height: 12), // subtitle
-            SizedBox(height: 18),
-            Row(children: [
-              Expanded(child: SkeletonBox(height: 40, radius: 20)),
-              SizedBox(width: 8),
-              Expanded(child: SkeletonBox(height: 40, radius: 20)),
-            ]),
-            SizedBox(height: 12),
-            SkeletonBox(height: 48, radius: 24), // download button
-          ],
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Shimmer(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Center(
+                      child: SkeletonBox(width: 40, height: 4, radius: 2),
+                    ),
+                    SizedBox(height: 16),
+                    SkeletonBox(height: 160, radius: 12),
+                    SizedBox(height: 14),
+                    SkeletonBox(width: 220, height: 16),
+                    SizedBox(height: 8),
+                    SkeletonBox(width: 140, height: 12),
+                    SizedBox(height: 18),
+                    Row(
+                      children: [
+                        Expanded(child: SkeletonBox(height: 40, radius: 20)),
+                        SizedBox(width: 8),
+                        Expanded(child: SkeletonBox(height: 40, radius: 20)),
+                      ],
+                    ),
+                    SizedBox(height: 12),
+                    SkeletonBox(height: 48, radius: 24),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 10),
+              Center(
+                child: Text(
+                  AppStrings.fetchingMediaInfo,
+                  style: const TextStyle(
+                    color: AppColors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

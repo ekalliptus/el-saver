@@ -7,6 +7,7 @@ pub mod jobs;
 pub mod media;
 pub mod security;
 pub mod threads;
+pub mod youtube;
 pub mod ytdlp;
 
 use std::sync::Arc;

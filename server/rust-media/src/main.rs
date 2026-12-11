@@ -12,8 +12,9 @@ use el_saver_media::config::AppConfig;
 use el_saver_media::handlers::AppState;
 use el_saver_media::instagram::HttpInstagramFetcher;
 use el_saver_media::jobs::DownloadJobStore;
-use el_saver_media::security::{sweep_expired_downloads, RateLimiter, SystemDnsResolver};
+use el_saver_media::security::{sweep_expired_downloads, CachedDnsResolver, RateLimiter, SystemDnsResolver};
 use el_saver_media::threads::HttpThreadsFetcher;
+use el_saver_media::youtube::HttpYoutubeInfoFetcher;
 use el_saver_media::ytdlp::SubprocessYtdlpRunner;
 
 #[tokio::main]
@@ -54,8 +55,12 @@ async fn main() {
         health_cache: RwLock::new(None),
         config,
         rate_limiter: RateLimiter::default(),
-        dns: Arc::new(SystemDnsResolver),
+        dns: Arc::new(CachedDnsResolver::new(
+            SystemDnsResolver,
+            Duration::from_secs(60),
+        )),
         ytdlp: Arc::new(SubprocessYtdlpRunner::new(ytdlp_bin)),
+        youtube_info: Arc::new(HttpYoutubeInfoFetcher::default()),
         threads: Arc::new(HttpThreadsFetcher::default()),
         instagram: Arc::new(HttpInstagramFetcher::default()),
     });

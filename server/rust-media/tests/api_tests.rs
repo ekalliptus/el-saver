@@ -27,12 +27,14 @@ use el_saver_media::media::{
     sanitize_title,
 };
 use el_saver_media::security::{
-    extract_client_ip, sweep_expired_downloads, validate_source_url, DnsResolver, RateLimiter,
+    extract_client_ip, sweep_expired_downloads, validate_source_url, CachedDnsResolver,
+    DnsResolver, RateLimiter,
 };
 use el_saver_media::threads::{
     extract_threads, extract_threads_shortcode, extract_threads_with_cookies, parse_threads_html,
     parse_threads_html_for_code, validate_threads_url, HttpThreadsFetcher, ThreadsFetcher,
 };
+use el_saver_media::youtube::YoutubeInfoFetcher;
 use el_saver_media::ytdlp::{YtdlpOutput, YtdlpRunner};
 
 const TEST_API_KEY: &str = "test-api-key";
@@ -222,11 +224,41 @@ impl InstagramFetcher for MockInstagramFetcher {
     }
 }
 
-fn make_state_with_instagram(
+struct MockYoutubeInfoFetcher {
+    result: Result<Value, String>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl MockYoutubeInfoFetcher {
+    fn err(msg: &str) -> Self {
+        Self {
+            result: Err(msg.to_string()),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn ok(value: Value) -> Self {
+        Self {
+            result: Ok(value),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+#[async_trait]
+impl YoutubeInfoFetcher for MockYoutubeInfoFetcher {
+    async fn fetch_info(&self, _video_id: &str, _cookie_dir: &std::path::Path) -> Result<Value, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.result.clone()
+    }
+}
+
+fn make_state_with_all(
     temp_dir: &TempDir,
     ytdlp: Arc<dyn YtdlpRunner>,
     threads: Arc<dyn ThreadsFetcher>,
     instagram: Arc<dyn InstagramFetcher>,
+    youtube_info: Arc<dyn YoutubeInfoFetcher>,
 ) -> Arc<AppState> {
     let download_dir = temp_dir.path().join("downloads");
     let cookie_dir = temp_dir.path().join("cookies");
@@ -251,6 +283,7 @@ fn make_state_with_instagram(
         rate_limiter: RateLimiter::default(),
         dns: Arc::new(MockDnsResolver::global_only()),
         ytdlp,
+        youtube_info,
         threads,
         instagram,
         info_semaphore: Arc::new(Semaphore::new(8)),
@@ -259,6 +292,21 @@ fn make_state_with_instagram(
         jobs: DownloadJobStore::new(),
         health_cache: RwLock::new(None),
     })
+}
+
+fn make_state_with_instagram(
+    temp_dir: &TempDir,
+    ytdlp: Arc<dyn YtdlpRunner>,
+    threads: Arc<dyn ThreadsFetcher>,
+    instagram: Arc<dyn InstagramFetcher>,
+) -> Arc<AppState> {
+    make_state_with_all(
+        temp_dir,
+        ytdlp,
+        threads,
+        instagram,
+        Arc::new(MockYoutubeInfoFetcher::err("skip in generic tests")),
+    )
 }
 
 fn make_state(
@@ -2077,4 +2125,134 @@ async fn async_download_job_reports_error_and_rejects_unknown_job_ids() {
             .unwrap();
         assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
     }
+}
+
+#[tokio::test]
+async fn youtube_info_uses_native_innertube_fast_path_without_spawning_ytdlp() {
+    let tmp = TempDir::new().unwrap();
+    let runner = MockYtdlpRunner::returning_err("should not be called");
+    let runner_calls = runner.calls.clone();
+    let yt_fetcher = MockYoutubeInfoFetcher::ok(json!({
+        "status": "ok",
+        "title": "Fast InnerTube Video",
+        "thumbnail": "https://i.ytimg.com/vi/meFcPRAMVzw/hqdefault.jpg",
+        "duration": 180,
+        "uploader": "TestChannel",
+        "formats": [{"height": 1080, "ext": "mp4", "quality": "1080p", "filesize": 123456}],
+        "audio": {"quality": "Audio (MP3)", "ext": "mp3", "height": 0, "filesize": null, "mode": "audio"}
+    }));
+    let yt_calls = yt_fetcher.calls.clone();
+
+    let state = make_state_with_all(
+        &tmp,
+        Arc::new(runner),
+        Arc::new(MockThreadsFetcher::ok("")),
+        Arc::new(MockInstagramFetcher::err("unused")),
+        Arc::new(yt_fetcher),
+    );
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(post_json(
+            "/info",
+            Some(TEST_API_KEY),
+            Some("10.8.0.20"),
+            json!({"url": "https://youtu.be/meFcPRAMVzw?si=jGGAJ"}),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(yt_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(runner_calls.load(Ordering::SeqCst), 0);
+    let body = json_body(resp).await;
+    assert_eq!(body["title"], "Fast InnerTube Video");
+    assert_eq!(body["formats"][0]["quality"], "1080p");
+}
+
+#[tokio::test]
+async fn youtube_stale_cookie_bot_challenge_retries_without_cookies() {
+    let tmp = TempDir::new().unwrap();
+    let recorded = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let recorded_ref = recorded.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+
+    let runner = Arc::new(MockYtdlpRunner::from_fn(move |args, _| {
+        let step = calls_ref.fetch_add(1, Ordering::SeqCst);
+        recorded_ref.lock().unwrap().push(args.to_vec());
+        if step == 0 {
+            assert!(args.iter().any(|a| a == "--cookies"));
+            Err("WARNING: The provided YouTube account cookies are no longer valid. ERROR: Sign in to confirm you're not a bot".to_string())
+        } else {
+            assert!(!args.iter().any(|a| a == "--cookies"));
+            Ok(YtdlpOutput {
+                stdout: r#"{"title":"PO Token Video","formats":[{"height":720,"ext":"mp4"}]}"#.to_string(),
+                stderr: String::new(),
+            })
+        }
+    }));
+
+    let state = make_state(&tmp, runner, Arc::new(MockThreadsFetcher::ok("")));
+    std::fs::write(
+        state.config.cookie_dir.join("youtube.txt"),
+        "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1900000000\tLOGIN_INFO\tstale\n",
+    )
+    .unwrap();
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(post_json(
+            "/info",
+            Some(TEST_API_KEY),
+            Some("10.8.0.21"),
+            json!({"url": "https://youtu.be/meFcPRAMVzw"}),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let body = json_body(resp).await;
+    assert_eq!(body["title"], "PO Token Video");
+}
+
+struct CountingDnsResolver {
+    calls: Arc<AtomicUsize>,
+    ip: IpAddr,
+}
+
+#[async_trait]
+impl DnsResolver for CountingDnsResolver {
+    async fn resolve(&self, host: &str) -> Result<Vec<IpAddr>, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if host == "private.internal.test" {
+            return Ok(vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))]);
+        }
+        Ok(vec![self.ip])
+    }
+}
+
+#[tokio::test]
+async fn cached_dns_resolver_caches_lookup_within_ttl_and_keeps_ssrf_block() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let resolver = CachedDnsResolver::new(
+        CountingDnsResolver {
+            calls: calls.clone(),
+            ip: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+        },
+        Duration::from_secs(60),
+    );
+
+    validate_source_url("https://Example.COM/a", &resolver)
+        .await
+        .unwrap();
+    validate_source_url("https://example.com/b", &resolver)
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    assert!(validate_source_url("https://private.internal.test/a", &resolver)
+        .await
+        .is_err());
 }

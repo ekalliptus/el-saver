@@ -5,8 +5,7 @@ class ApiConfig {
   static const List<String> cobaltInstances = [
     // Self-hosted: has synced cookies, best for login-gated content
     "https://api.ekalliptus.com",
-    // Public no-auth instances (verified live) - fallback
-    "https://co.eepy.today",
+    // Public no-auth instance (verified live) - fallback
     "https://co.otomir23.me",
   ];
 

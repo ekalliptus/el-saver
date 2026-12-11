@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
@@ -159,6 +159,61 @@ impl DnsResolver for SystemDnsResolver {
             .await
             .map_err(|e| e.to_string())?;
         Ok(addrs.map(|sa| sa.ip()).collect())
+    }
+}
+
+const MAX_DNS_CACHE_ENTRIES: usize = 512;
+
+/// In-memory TTL cache around any [DnsResolver] to eliminate redundant OS DNS lookups.
+pub struct CachedDnsResolver<R> {
+    inner: Arc<R>,
+    ttl: Duration,
+    entries: Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>,
+}
+
+impl<R> CachedDnsResolver<R> {
+    pub fn new(inner: R, ttl: Duration) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            ttl,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl<R: DnsResolver + 'static> DnsResolver for CachedDnsResolver<R> {
+    async fn resolve(&self, host: &str) -> Result<Vec<IpAddr>, String> {
+        let normalized = host.trim().to_lowercase();
+        let now = Instant::now();
+        {
+            let mut map = self.entries.lock().expect("dns cache mutex poisoned");
+            if let Some((inserted_at, cached)) = map.get(&normalized) {
+                if now.saturating_duration_since(*inserted_at) < self.ttl {
+                    return Ok(cached.clone());
+                }
+            }
+            map.remove(&normalized);
+        }
+
+        let ips = self.inner.resolve(&normalized).await?;
+        if !ips.is_empty() && !self.ttl.is_zero() {
+            let mut map = self.entries.lock().expect("dns cache mutex poisoned");
+            if map.len() >= MAX_DNS_CACHE_ENTRIES {
+                map.retain(|_, (t, _)| now.saturating_duration_since(*t) < self.ttl);
+                if map.len() >= MAX_DNS_CACHE_ENTRIES {
+                    if let Some(oldest_key) = map
+                        .iter()
+                        .min_by_key(|(_, (t, _))| *t)
+                        .map(|(k, _)| k.clone())
+                    {
+                        map.remove(&oldest_key);
+                    }
+                }
+            }
+            map.insert(normalized, (Instant::now(), ips.clone()));
+        }
+        Ok(ips)
     }
 }
 

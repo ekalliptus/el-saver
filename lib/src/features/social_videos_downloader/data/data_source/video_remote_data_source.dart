@@ -32,9 +32,21 @@ abstract class VideoBaseRemoteDataSource {
   });
 }
 
+class _BotChallengeException implements Exception {
+  final String message;
+  const _BotChallengeException(this.message);
+
+  @override
+  String toString() => message;
+}
+
 class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
   final DioHelper dioHelper;
   final Duration pollInterval;
+  late final Dio _tunnelCheckDio = Dio(BaseOptions(
+    connectTimeout: const Duration(seconds: 3),
+    receiveTimeout: const Duration(seconds: 3),
+  ));
 
   TiktokVideoRemoteDataSource({
     required this.dioHelper,
@@ -162,7 +174,9 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
         final info = await _tryGetVideoInfoFromYtdlp(url);
         if (info.success && info.videoLinks.isNotEmpty) return info;
       } catch (e) {
-        if (e is TooManyRequestsFailure || e is AuthRequiredFailure) {
+        if (e is TooManyRequestsFailure ||
+            e is AuthRequiredFailure ||
+            e is _BotChallengeException) {
           onOwnBackendFailure?.call(e, isYtdlp: true);
           rethrow;
         }
@@ -180,7 +194,9 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
       try {
         return await _tryGetVideoFromYtdlp(url);
       } catch (e) {
-        if (e is TooManyRequestsFailure || e is AuthRequiredFailure) {
+        if (e is TooManyRequestsFailure ||
+            e is AuthRequiredFailure ||
+            e is _BotChallengeException) {
           onOwnBackendFailure?.call(e, isYtdlp: true);
           rethrow;
         }
@@ -354,7 +370,15 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
       throw Exception("Cobalt error: $code");
     }
 
-    if (status == "tunnel" || status == "redirect") {
+    if (status == "redirect") {
+      final directUrl = data["url"] as String? ?? "";
+      if (directUrl.isNotEmpty) {
+        return VideoModel.fromCobalt(data, videoLink);
+      }
+      throw Exception(AppStrings.tunnelNotValidForVideo);
+    }
+
+    if (status == "tunnel") {
       final tunnelUrl = data["url"] as String? ?? "";
       if (tunnelUrl.isNotEmpty && await _validateTunnelUrl(tunnelUrl)) {
         return VideoModel.fromCobalt(data, videoLink);
@@ -391,11 +415,7 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
   /// HEAD check tunnel URL to verify it will return actual data
   Future<bool> _validateTunnelUrl(String tunnelUrl) async {
     try {
-      final dio = Dio();
-      dio.options.connectTimeout = const Duration(seconds: 5);
-      dio.options.receiveTimeout = const Duration(seconds: 5);
-
-      final response = await dio.head(tunnelUrl);
+      final response = await _tunnelCheckDio.head(tunnelUrl);
       if (response.statusCode != 200) return false;
 
       final estimated = response.headers.value('estimated-content-length');
@@ -475,7 +495,7 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
       );
     }
     if (body['errorType']?.toString() == 'bot-challenge') {
-      throw Exception(AppStrings.serverBotChallengeError);
+      throw _BotChallengeException(AppStrings.serverBotChallengeError);
     }
     if (detail.trim().isNotEmpty) {
       final detailText = detail.trim();
@@ -616,6 +636,8 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
 
     final deadline = DateTime.now().add(maxWait);
     var consecutivePollErrors = 0;
+    var pollAttempt = 0;
+    const warmupMs = [350, 700, 1200];
 
     while (true) {
       if (cancelToken?.isCancelled == true) {
@@ -628,13 +650,21 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
         throw Exception(AppStrings.serverTimeoutError);
       }
 
+      final stepDelay = pollAttempt < warmupMs.length
+          ? Duration(
+              milliseconds:
+                  warmupMs[pollAttempt].clamp(0, pollInterval.inMilliseconds),
+            )
+          : pollInterval;
+      pollAttempt++;
+
       if (cancelToken != null) {
         await Future.any<void>([
-          Future<void>.delayed(pollInterval),
+          Future<void>.delayed(stepDelay),
           cancelToken.whenCancel.then((_) {}),
         ]);
       } else {
-        await Future<void>.delayed(pollInterval);
+        await Future<void>.delayed(stepDelay);
       }
 
       if (cancelToken?.isCancelled == true) {

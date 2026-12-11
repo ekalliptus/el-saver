@@ -11,6 +11,7 @@ import '../utils/app_constants.dart';
 
 class DioHelper {
   final Dio dio;
+  final Map<String, Dio> _baseClients = {};
 
   DioHelper({required this.dio}) {
     dio.options = BaseOptions(
@@ -25,6 +26,21 @@ class DioHelper {
     dio.interceptors.add(sl<AppInterceptors>());
   }
 
+  Dio _clientFor(String baseUrl, Duration connectTimeout) {
+    final key = '$baseUrl|${connectTimeout.inMilliseconds}';
+    return _baseClients.putIfAbsent(key, () {
+      final client = Dio(BaseOptions(
+        baseUrl: baseUrl,
+        receiveDataWhenStatusError: true,
+        connectTimeout: connectTimeout,
+      ));
+      if (kDebugMode && sl.isRegistered<LogInterceptor>()) {
+        client.interceptors.add(sl<LogInterceptor>());
+      }
+      return client;
+    });
+  }
+
   Future<Response> get({
     required String path,
     Map<String, dynamic>? queryParams,
@@ -32,16 +48,15 @@ class DioHelper {
     Map<String, dynamic>? customHeaders,
   }) async {
     if (baseUrl != null) {
-      final tempDio = Dio();
-      tempDio.options = BaseOptions(
-        baseUrl: baseUrl,
-        receiveDataWhenStatusError: true,
-        connectTimeout: const Duration(seconds: 15),
-        receiveTimeout: const Duration(seconds: 30),
-        headers: customHeaders ?? dio.options.headers,
+      final client = _clientFor(baseUrl, const Duration(seconds: 15));
+      return await client.get(
+        path,
+        queryParameters: queryParams,
+        options: Options(
+          headers: customHeaders ?? dio.options.headers,
+          receiveTimeout: const Duration(seconds: 30),
+        ),
       );
-      if (kDebugMode) tempDio.interceptors.add(sl<LogInterceptor>());
-      return await tempDio.get(path, queryParameters: queryParams);
     }
     return await dio.get(path, queryParameters: queryParams);
   }
@@ -56,19 +71,16 @@ class DioHelper {
     Duration? receiveTimeout,
   }) async {
     if (baseUrl != null) {
-      final tempDio = Dio();
-      tempDio.options = BaseOptions(
-        baseUrl: baseUrl,
-        receiveDataWhenStatusError: true,
-        connectTimeout: connectTimeout ?? const Duration(seconds: 15),
-        receiveTimeout: receiveTimeout ?? const Duration(seconds: 30),
-        headers: customHeaders ?? {"Content-Type": "application/json"},
-      );
-      if (kDebugMode) tempDio.interceptors.add(sl<LogInterceptor>());
-      return await tempDio.post(
+      final resolvedConnect = connectTimeout ?? const Duration(seconds: 15);
+      final client = _clientFor(baseUrl, resolvedConnect);
+      return await client.post(
         path,
         data: data,
         queryParameters: queryParams,
+        options: Options(
+          headers: customHeaders ?? const {"Content-Type": "application/json"},
+          receiveTimeout: receiveTimeout ?? const Duration(seconds: 30),
+        ),
       );
     }
 

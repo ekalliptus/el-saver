@@ -38,6 +38,7 @@ use crate::security::{
 use crate::threads::{
     extract_threads_with_cookies, is_threads_url, threads_info_response, ThreadsFetcher,
 };
+use crate::youtube::{extract_youtube_video_id, YoutubeInfoFetcher};
 use crate::ytdlp::YtdlpRunner;
 use url::Url;
 
@@ -56,6 +57,7 @@ pub struct AppState {
     pub rate_limiter: RateLimiter,
     pub dns: Arc<dyn DnsResolver>,
     pub ytdlp: Arc<dyn YtdlpRunner>,
+    pub youtube_info: Arc<dyn YoutubeInfoFetcher>,
     pub threads: Arc<dyn ThreadsFetcher>,
     pub instagram: Arc<dyn InstagramFetcher>,
     pub info_semaphore: Arc<Semaphore>,
@@ -140,6 +142,48 @@ fn warn_ytdlp_failure(endpoint: &str, err: &str) {
 fn warn_threads_failure(endpoint: &str, err: &str) {
     let preview: String = err.chars().take(200).collect();
     tracing::warn!("threads {endpoint} failed: {preview}");
+}
+
+fn is_stale_cookie_bot_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    lower.contains("cookies are no longer valid") || classify_error(err) == "bot-challenge"
+}
+
+async fn run_ytdlp_with_cookie_fallback(
+    state: &AppState,
+    target_url: &str,
+    base_args: &[String],
+    timeout_secs: u64,
+    endpoint_label: &str,
+) -> Result<crate::ytdlp::YtdlpOutput, String> {
+    let cookie_guard = prepare_cookie_args(target_url, &state.config.cookie_dir);
+    let had_cookies = !cookie_guard.args.is_empty();
+
+    let mut args = base_args.to_vec();
+    args.extend(cookie_guard.args.iter().cloned());
+    args.push("--".to_string());
+    args.push(target_url.to_string());
+
+    let out = state.ytdlp.run(&args, timeout_secs).await;
+    drop(cookie_guard);
+
+    match out {
+        Ok(ok) => Ok(ok),
+        Err(err)
+            if had_cookies
+                && cookie_platform(target_url) == Some("youtube")
+                && is_stale_cookie_bot_error(&err) =>
+        {
+            tracing::warn!(
+                "YouTube {endpoint_label} hit bot/stale-cookie rejection with cookies; retrying without cookies"
+            );
+            let mut no_cookie_args = base_args.to_vec();
+            no_cookie_args.push("--".to_string());
+            no_cookie_args.push(target_url.to_string());
+            state.ytdlp.run(&no_cookie_args, timeout_secs).await
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn normalize_threads_scheme(raw_url: &str) -> String {
@@ -287,13 +331,38 @@ async fn get_info_inner(
         };
     }
 
-    let mut args = vec!["-j".to_string(), "--no-playlist".to_string()];
-    let _cookie_guard = prepare_cookie_args(&target_url, &state.config.cookie_dir);
-    args.extend(_cookie_guard.args.iter().cloned());
-    args.push("--".to_string());
-    args.push(target_url.clone());
+    if let Some(video_id) = extract_youtube_video_id(&target_url) {
+        match state
+            .youtube_info
+            .fetch_info(&video_id, &state.config.cookie_dir)
+            .await
+        {
+            Ok(body) => {
+                let cached = cache_info(body);
+                return ((StatusCode::OK, Json(cached)).into_response(), "youtube-innertube");
+            }
+            Err(reason) => {
+                let preview: String = reason.chars().take(160).collect();
+                tracing::debug!("youtube innertube fast-path skipped: {preview}");
+            }
+        }
+    }
 
-    let out = match state.ytdlp.run(&args, YTDLP_INFO_TIMEOUT_SECS).await {
+    let args = vec![
+        "-j".to_string(),
+        "--no-playlist".to_string(),
+        "--no-check-formats".to_string(),
+    ];
+
+    let out = match run_ytdlp_with_cookie_fallback(
+        &state,
+        &target_url,
+        &args,
+        YTDLP_INFO_TIMEOUT_SECS,
+        "/info",
+    )
+    .await
+    {
         Ok(out) => out,
         Err(err) => {
             warn_ytdlp_failure("/info", &err);
@@ -555,19 +624,23 @@ async fn execute_download_core(
     }
 
     let muxed_spec = format!("best[height<={height}][ext=mp4]/best[height<={height}]/best");
-    let mut args = vec![
+    let args = vec![
         "-f".to_string(),
         muxed_spec,
         "--no-playlist".to_string(),
         "--print".to_string(),
         "%(urls)s|@@|%(title)s|@@|%(ext)s".to_string(),
     ];
-    let _cookie_guard = prepare_cookie_args(target_url, &state.config.cookie_dir);
-    args.extend(_cookie_guard.args.iter().cloned());
-    args.push("--".to_string());
-    args.push(target_url.to_string());
 
-    let out = match state.ytdlp.run(&args, YTDLP_INFO_TIMEOUT_SECS).await {
+    let out = match run_ytdlp_with_cookie_fallback(
+        state,
+        target_url,
+        &args,
+        YTDLP_INFO_TIMEOUT_SECS,
+        "/download",
+    )
+    .await
+    {
         Ok(out) => out,
         Err(err) => {
             warn_ytdlp_failure("/download", &err);
@@ -912,16 +985,16 @@ async fn download_and_serve(
         "--print".to_string(),
         "after_move:%(title)s|@@|%(filepath)s".to_string(),
     ]);
-    let _cookie_guard = prepare_cookie_args(url, &state.config.cookie_dir);
-    args.extend(_cookie_guard.args.iter().cloned());
-    args.push("--".to_string());
-    args.push(url.to_string());
 
     let result = async {
-        let out = state
-            .ytdlp
-            .run(&args, YTDLP_DOWNLOAD_TIMEOUT_SECS)
-            .await?;
+        let out = run_ytdlp_with_cookie_fallback(
+            state,
+            url,
+            &args,
+            YTDLP_DOWNLOAD_TIMEOUT_SECS,
+            "/download-file",
+        )
+        .await?;
 
         let trimmed = out.stdout.trim();
         let (title_raw, path_str) = match trimmed.rsplit_once("|@@|") {

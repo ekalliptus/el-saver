@@ -144,6 +144,8 @@ impl Default for HttpInstagramFetcher {
         let client = reqwest::Client::builder()
             .redirect(Policy::none())
             .timeout(Duration::from_secs(THREADS_TIMEOUT_SECS))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
             .build()
             .expect("reqwest client builds");
         Self { client }

@@ -1805,4 +1805,13 @@ class AppStrings {
         return "Preparing media on server...";
     }
   }
+
+  static String get fetchingMediaInfo {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Mengambil info media...";
+      case SupportedLanguage.english:
+        return "Fetching media info...";
+    }
+  }
 }

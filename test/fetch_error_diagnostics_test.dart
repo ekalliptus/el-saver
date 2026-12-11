@@ -253,8 +253,10 @@ void main() {
         'for how to manually pass cookies. Also see https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies';
     expect(longBotError.length, greaterThan(140));
 
+    final calls = <String>[];
     final ds = TiktokVideoRemoteDataSource(
       dioHelper: _FakeDioHelper(({required path, baseUrl, data}) async {
+        calls.add('$baseUrl$path');
         if (baseUrl == ApiConfig.ytdlpApiUrl) {
           throw DioException(
             requestOptions: RequestOptions(path: path),
@@ -283,6 +285,14 @@ void main() {
     final result = await ds.getVideo(ytUrl);
     expect(result.success, isFalse);
     expect(result.message, AppStrings.serverBotChallengeError);
+    expect(
+      calls.where((c) => c == '${ApiConfig.ytdlpApiUrl}/download'),
+      isEmpty,
+    );
+    expect(
+      ApiConfig.cobaltInstances.any((u) => u.contains('co.eepy.today')),
+      isFalse,
+    );
   });
 
   test('Threads URL routes directly to yt-dlp /info before Cobalt', () async {
