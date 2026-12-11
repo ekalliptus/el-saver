@@ -2030,7 +2030,7 @@ async fn async_download_job_lifecycle_for_youtube_and_files_serving() {
     let tmp = TempDir::new().unwrap();
     let runner = Arc::new(MockYtdlpRunner::from_fn(|args, _| {
         let f_idx = args.iter().position(|a| a == "-f").unwrap();
-        assert!(args[f_idx + 1].contains("[vcodec^=avc1]+bestaudio[ext=m4a]"));
+        assert!(args[f_idx + 1].contains("[vcodec^=avc1][filesize<=?500M]+bestaudio[ext=m4a]"));
         assert!(args.windows(2).any(|w| w == ["--concurrent-fragments", "4"]));
 
         let o_idx = args.iter().position(|a| a == "-o").unwrap();
