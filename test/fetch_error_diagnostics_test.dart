@@ -21,10 +21,17 @@ class _FakeDioHelper implements DioHelper {
     String? baseUrl,
   })? onGet;
 
-  _FakeDioHelper(this.onPost, {this.onGet});
+  final void Function(String baseUrl)? onResetClient;
+
+  _FakeDioHelper(this.onPost, {this.onGet, this.onResetClient});
 
   @override
   Dio get dio => Dio();
+
+  @override
+  void resetClient(String baseUrl) {
+    onResetClient?.call(baseUrl);
+  }
 
   @override
   Future<Response<dynamic>> post({
@@ -45,6 +52,9 @@ class _FakeDioHelper implements DioHelper {
     Map<String, dynamic>? queryParams,
     String? baseUrl,
     Map<String, dynamic>? customHeaders,
+    CancelToken? cancelToken,
+    Duration? connectTimeout,
+    Duration? receiveTimeout,
   }) {
     if (onGet != null) {
       return onGet!(path: path, baseUrl: baseUrl);
@@ -619,5 +629,62 @@ void main() {
     expect(model.title, 'Spider-Man Bstation');
     expect(model.videoLinks.length, 3);
     expect(calls, ['${ApiConfig.ytdlpApiUrl}/info']);
+  });
+
+  test('resolveMedia survives transient polling errors and resets pooled client',
+      () async {
+    var pollCount = 0;
+    var resetCount = 0;
+    final ds = TiktokVideoRemoteDataSource(
+      pollInterval: const Duration(milliseconds: 5),
+      dioHelper: _FakeDioHelper(
+        ({required path, baseUrl, data}) async => Response<dynamic>(
+          requestOptions: RequestOptions(path: path),
+          statusCode: 202,
+          data: {
+            'jobId': 'dddddddddddddddddddddddddddddddd',
+            'status': 'queued',
+          },
+        ),
+        onResetClient: (_) => resetCount++,
+        onGet: ({required path, baseUrl}) async {
+          pollCount++;
+          if (pollCount <= 5) {
+            throw DioException(
+              requestOptions: RequestOptions(path: path),
+              type: DioExceptionType.connectionError,
+              error: const SocketException('Software caused connection abort'),
+            );
+          }
+          return Response<dynamic>(
+            requestOptions: RequestOptions(path: path),
+            statusCode: 200,
+            data: {
+              'status': 'done',
+              'result': {
+                'status': 'tunnel',
+                'url': '/files/bili_retry.mp4',
+                'filename': 'bili_retry.mp4',
+                'mediaKind': 'video',
+              },
+            },
+          );
+        },
+      ),
+    );
+
+    final resolved = await ds.resolveMedia(
+      'https://bili.im/NbJJu0u',
+      const VideoLink(
+        id: 'quality-532',
+        quality: '532p',
+        link: '',
+        height: 532,
+        isDeferred: true,
+      ),
+    );
+    expect(pollCount, 6);
+    expect(resetCount, 5);
+    expect(resolved.url, '${ApiConfig.ytdlpApiUrl}/files/bili_retry.mp4');
   });
 }

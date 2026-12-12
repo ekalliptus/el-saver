@@ -15,6 +15,7 @@ class DownloadItem extends Equatable {
   final String videoTitle;
   final DateTime downloadTime;
   final String? thumbnailPath;
+  final String? errorMessage;
 
   DownloadItem({
     required this.video,
@@ -26,6 +27,7 @@ class DownloadItem extends Equatable {
     this.platform = SocialPlatform.unknown,
     this.videoTitle = "",
     this.thumbnailPath,
+    this.errorMessage,
     DateTime? downloadTime,
   }) : downloadTime = downloadTime ?? DateTime.now();
 
@@ -41,6 +43,7 @@ class DownloadItem extends Equatable {
         videoTitle,
         downloadTime,
         thumbnailPath,
+        errorMessage,
       ];
 
   String get platformName => _platformNames[platform] ?? "Unknown";
@@ -56,6 +59,8 @@ class DownloadItem extends Equatable {
     String? videoTitle,
     DateTime? downloadTime,
     String? thumbnailPath,
+    String? errorMessage,
+    bool clearError = false,
   }) {
     return DownloadItem(
       video: video ?? this.video,
@@ -68,6 +73,7 @@ class DownloadItem extends Equatable {
       videoTitle: videoTitle ?? this.videoTitle,
       downloadTime: downloadTime ?? this.downloadTime,
       thumbnailPath: thumbnailPath ?? this.thumbnailPath,
+      errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
     );
   }
 
@@ -83,6 +89,7 @@ class DownloadItem extends Equatable {
       'videoTitle': videoTitle,
       'downloadTime': downloadTime.toIso8601String(),
       'thumbnailPath': thumbnailPath,
+      'errorMessage': errorMessage,
     };
   }
 
@@ -104,6 +111,7 @@ class DownloadItem extends Equatable {
       videoTitle: json['videoTitle'] ?? "",
       downloadTime: DateTime.parse(json['downloadTime']),
       thumbnailPath: json['thumbnailPath'],
+      errorMessage: json['errorMessage']?.toString(),
     );
   }
 

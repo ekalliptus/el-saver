@@ -67,8 +67,37 @@ pub struct AppState {
     pub info_semaphore: Arc<Semaphore>,
     pub download_semaphore: Arc<Semaphore>,
     pub info_cache: InfoCache,
+    pub download_cache: InfoCache,
     pub jobs: DownloadJobStore,
     pub health_cache: RwLock<Option<(Instant, CachedHealth)>>,
+}
+
+fn download_cache_key(url: &str, mode: &str, quality: &str) -> String {
+    let normalized_quality = if mode == "audio" { "audio" } else { quality };
+    format!("{mode}|{normalized_quality}|{url}")
+}
+
+async fn get_valid_cached_download(state: &AppState, key: &str) -> Option<Value> {
+    let cached = state.download_cache.get(key)?;
+    if cached.get("status").and_then(Value::as_str) != Some("tunnel") {
+        return Some(cached);
+    }
+    let url = cached.get("url").and_then(Value::as_str).unwrap_or("");
+    let Some(file_name) = url.rsplit('/').next().filter(|s| !s.is_empty()) else {
+        state.download_cache.remove(key);
+        return None;
+    };
+    let Some(filepath) = resolve_served_file(&state.config.download_dir, file_name) else {
+        state.download_cache.remove(key);
+        return None;
+    };
+    match tokio::fs::metadata(&filepath).await {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => Some(cached),
+        _ => {
+            state.download_cache.remove(key);
+            None
+        }
+    }
 }
 
 fn default_quality() -> String {
@@ -486,6 +515,11 @@ async fn get_download_inner(
         return (error_response(err, None), "invalid-url");
     }
 
+    let raw_key = download_cache_key(&raw_url, &mode, &quality);
+    if let Some(cached) = get_valid_cached_download(&state, &raw_key).await {
+        return ((StatusCode::OK, Json(cached)).into_response(), "cache");
+    }
+
     let _permit = match acquire_slot(
         &state.download_semaphore,
         state.config.queue_wait_timeout_secs,
@@ -501,8 +535,24 @@ async fn get_download_inner(
         Err(resp) => return (resp, "share-error"),
     };
 
+    let target_key = download_cache_key(&target_url, &mode, &quality);
+    if target_url != raw_url {
+        if let Some(cached) = get_valid_cached_download(&state, &target_key).await {
+            state.download_cache.insert(raw_key, cached.clone());
+            return ((StatusCode::OK, Json(cached)).into_response(), "cache");
+        }
+    }
+
     match execute_download_core(&state, &target_url, &quality, &mode).await {
-        Ok((body, source_tag)) => ((StatusCode::OK, Json(body)).into_response(), source_tag),
+        Ok((body, source_tag)) => {
+            if body.get("status").and_then(Value::as_str) == Some("tunnel") {
+                state.download_cache.insert(target_key, body.clone());
+                if target_url != raw_url {
+                    state.download_cache.insert(raw_key, body.clone());
+                }
+            }
+            ((StatusCode::OK, Json(body)).into_response(), source_tag)
+        }
         Err((err, kind)) => (error_response(err, kind), "error"),
     }
 }
@@ -752,9 +802,31 @@ pub async fn create_download_job(
         return error_response(err, None);
     }
 
-    let Ok(job_id) = state.jobs.create_job() else {
+    let raw_key = download_cache_key(&raw_url, &mode, &quality);
+    if let Some(cached) = get_valid_cached_download(&state, &raw_key).await {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "status": "done",
+                "result": cached,
+            })),
+        )
+            .into_response();
+    }
+
+    let Ok((job_id, is_new)) = state.jobs.get_or_create_job(&raw_key) else {
         return busy_response();
     };
+    if !is_new {
+        return (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "jobId": job_id,
+                "status": "queued",
+            })),
+        )
+            .into_response();
+    }
 
     let host_log = target_host_for_log(&raw_url);
     let state_bg = state.clone();
@@ -809,8 +881,34 @@ pub async fn create_download_job(
             }
         };
 
+        let target_key = download_cache_key(&target_url, &mode, &quality);
+        if target_url != raw_url {
+            if let Some(cached) = get_valid_cached_download(&state_bg, &target_key).await {
+                state_bg.download_cache.insert(raw_key, cached.clone());
+                state_bg.jobs.set_done(&job_id_bg, cached);
+                tracing::info!(
+                    endpoint = "/jobs/download",
+                    job_id = %job_id_bg,
+                    status = 200,
+                    latency_ms = started.elapsed().as_millis() as u64,
+                    host = %host_log,
+                    mode = %mode,
+                    quality = %quality,
+                    source = "cache",
+                    "async download job finished"
+                );
+                return;
+            }
+        }
+
         match execute_download_core(&state_bg, &target_url, &quality, &mode).await {
             Ok((body, source_tag)) => {
+                if body.get("status").and_then(Value::as_str) == Some("tunnel") {
+                    state_bg.download_cache.insert(target_key, body.clone());
+                    if target_url != raw_url {
+                        state_bg.download_cache.insert(raw_key, body.clone());
+                    }
+                }
                 state_bg.jobs.set_done(&job_id_bg, body);
                 tracing::info!(
                     endpoint = "/jobs/download",
@@ -875,8 +973,18 @@ pub async fn get_download_job(
         return resp;
     }
     match state.jobs.get_json(&job_id) {
-        Some(body) => (StatusCode::OK, Json(body)).into_response(),
-        None => simple_error(StatusCode::NOT_FOUND, "Job not found"),
+        Some(body) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(body),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(json!({ "detail": "Job not found", "errorType": "not-found" })),
+        )
+            .into_response(),
     }
 }
 

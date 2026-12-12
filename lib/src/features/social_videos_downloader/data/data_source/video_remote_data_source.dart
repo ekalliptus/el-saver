@@ -668,12 +668,18 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
         throw Exception(AppStrings.serverTimeoutError);
       }
 
-      final stepDelay = pollAttempt < warmupMs.length
+      Duration stepDelay = pollAttempt < warmupMs.length
           ? Duration(
               milliseconds:
                   warmupMs[pollAttempt].clamp(0, pollInterval.inMilliseconds),
             )
           : pollInterval;
+      if (consecutivePollErrors > 0 && pollInterval.inMilliseconds >= 500) {
+        final backoffMs =
+            (pollInterval.inMilliseconds * consecutivePollErrors.clamp(1, 3))
+                .clamp(500, 5000);
+        stepDelay = Duration(milliseconds: backoffMs);
+      }
       pollAttempt++;
 
       if (cancelToken != null) {
@@ -701,8 +707,15 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
             'Accept': 'application/json',
             'X-Api-Key': ApiConfig.ytdlpApiKey,
           },
+          cancelToken: cancelToken,
+          connectTimeout: const Duration(seconds: 10),
+          receiveTimeout: const Duration(seconds: 15),
         );
       } on DioException catch (e) {
+        if (e.type == DioExceptionType.cancel ||
+            cancelToken?.isCancelled == true) {
+          rethrow;
+        }
         final status = e.response?.statusCode;
         if (status == 429) {
           final platform = DownloadItem.detectPlatform(targetUrl);
@@ -714,8 +727,9 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
         if (status == 401 || status == 403 || status == 404) {
           rethrow;
         }
+        dioHelper.resetClient(baseUrl);
         consecutivePollErrors++;
-        if (consecutivePollErrors >= 3) rethrow;
+        if (consecutivePollErrors >= 15) rethrow;
         continue;
       }
 
@@ -739,8 +753,9 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
         );
       }
       if (pollCode >= 500 || pollMap == null) {
+        dioHelper.resetClient(baseUrl);
         consecutivePollErrors++;
-        if (consecutivePollErrors >= 3) {
+        if (consecutivePollErrors >= 15) {
           throw Exception(
               pollMap?['detail']?.toString() ?? AppStrings.failedToPrepareMedia);
         }

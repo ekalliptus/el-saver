@@ -26,6 +26,7 @@ class MainActivity: FlutterActivity() {
     private val THUMBNAIL_CHANNEL = "video_thumbnail"
     private val DEVICE_ID_CHANNEL = "device_id"
     private val SHARE_INTENT_CHANNEL = "share_intent"
+    private val DOWNLOAD_FG_CHANNEL = "download_foreground"
     private var methodChannel: MethodChannel? = null
     private var shareChannel: MethodChannel? = null
     private var pendingSharedText: String? = null
@@ -173,6 +174,39 @@ class MainActivity: FlutterActivity() {
                 result.success(initial)
             } else {
                 result.notImplemented()
+            }
+        }
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            DOWNLOAD_FG_CHANNEL
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "start" -> {
+                    val title = call.argument<String>("title") ?: "EL-Saver"
+                    val svcIntent = Intent(this, DownloadForegroundService::class.java).apply {
+                        action = DownloadForegroundService.ACTION_START
+                        putExtra(DownloadForegroundService.EXTRA_TITLE, title)
+                    }
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            startForegroundService(svcIntent)
+                        } else {
+                            startService(svcIntent)
+                        }
+                        result.success(true)
+                    } catch (_: Exception) {
+                        result.success(false)
+                    }
+                }
+                "stop" -> {
+                    try {
+                        stopService(Intent(this, DownloadForegroundService::class.java))
+                    } catch (_: Exception) {
+                    }
+                    result.success(true)
+                }
+                else -> result.notImplemented()
             }
         }
     }

@@ -38,11 +38,17 @@ class _FakeDioHelper implements DioHelper {
   }
 
   @override
+  void resetClient(String baseUrl) {}
+
+  @override
   Future<Response<dynamic>> get({
     required String path,
     Map<String, dynamic>? queryParams,
     String? baseUrl,
     Map<String, dynamic>? customHeaders,
+    CancelToken? cancelToken,
+    Duration? connectTimeout,
+    Duration? receiveTimeout,
   }) {
     throw UnimplementedError();
   }

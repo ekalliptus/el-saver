@@ -324,6 +324,7 @@ fn make_state_with_bilibili(
         info_semaphore: Arc::new(Semaphore::new(8)),
         download_semaphore: Arc::new(Semaphore::new(4)),
         info_cache: InfoCache::new(Duration::from_secs(120), 64),
+        download_cache: InfoCache::new(Duration::from_secs(3600), 64),
         jobs: DownloadJobStore::new(),
         health_cache: RwLock::new(None),
     })
@@ -2486,4 +2487,108 @@ async fn bilibili_short_url_rejects_non_bilibili_redirect_target() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(runner_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn async_download_job_reuses_cached_file_and_deduplicates_inflight_jobs() {
+    let tmp = TempDir::new().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+
+    let runner = Arc::new(MockYtdlpRunner::from_fn(move |args, _| {
+        calls_ref.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(80));
+        let o_idx = args.iter().position(|a| a == "-o").unwrap();
+        let actual = PathBuf::from(args[o_idx + 1].replace("%(ext)s", "mp4"));
+        std::fs::write(&actual, b"\x00\x00\x00\x18ftypisombilicache").unwrap();
+        Ok(YtdlpOutput {
+            stdout: format!("Cached Bili Video|@@|{}", actual.display()),
+            stderr: String::new(),
+        })
+    }));
+
+    let state = make_state(&tmp, runner, Arc::new(MockThreadsFetcher::ok("")));
+    let download_dir = state.config.download_dir.clone();
+    let app = build_router(state);
+
+    let (r1, r2) = tokio::join!(
+        app.clone().oneshot(post_json(
+            "/jobs/download",
+            Some(TEST_API_KEY),
+            Some("10.8.0.25"),
+            json!({"url": "https://www.bilibili.tv/en/video/4801896785779200", "quality": "532", "mode": "video"}),
+        )),
+        app.clone().oneshot(post_json(
+            "/jobs/download",
+            Some(TEST_API_KEY),
+            Some("10.8.0.25"),
+            json!({"url": "https://www.bilibili.tv/en/video/4801896785779200", "quality": "532", "mode": "video"}),
+        )),
+    );
+    assert_eq!(r1.status(), StatusCode::ACCEPTED);
+    assert_eq!(r2.status(), StatusCode::ACCEPTED);
+    let j1 = json_body(r1).await;
+    let j2 = json_body(r2).await;
+    assert_eq!(j1["jobId"], j2["jobId"]);
+    let job_id = j1["jobId"].as_str().unwrap().to_string();
+
+    let mut done_url = String::new();
+    for _ in 0..40 {
+        let poll_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&format!("/jobs/{job_id}"))
+                    .header("x-api-key", TEST_API_KEY)
+                    .header("x-forwarded-for", "10.8.0.25")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            poll_resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let body = json_body(poll_resp).await;
+        if body["status"] == "done" {
+            done_url = body["result"]["url"].as_str().unwrap().to_string();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(done_url.starts_with("/files/"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Subsequent job request returns immediate 200 done from download_cache without spawning yt-dlp.
+    let cached_resp = app
+        .clone()
+        .oneshot(post_json(
+            "/jobs/download",
+            Some(TEST_API_KEY),
+            Some("10.8.0.25"),
+            json!({"url": "https://www.bilibili.tv/en/video/4801896785779200", "quality": "532", "mode": "video"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cached_resp.status(), StatusCode::OK);
+    let cached_body = json_body(cached_resp).await;
+    assert_eq!(cached_body["status"], "done");
+    assert_eq!(cached_body["result"]["url"], done_url);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Deleting the file from disk invalidates the cache entry so the next request re-runs yt-dlp.
+    let file_name = done_url.rsplit('/').next().unwrap();
+    std::fs::remove_file(download_dir.join(file_name)).unwrap();
+    let invalidated_resp = app
+        .oneshot(post_json(
+            "/jobs/download",
+            Some(TEST_API_KEY),
+            Some("10.8.0.25"),
+            json!({"url": "https://www.bilibili.tv/en/video/4801896785779200", "quality": "532", "mode": "video"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalidated_resp.status(), StatusCode::ACCEPTED);
 }

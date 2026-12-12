@@ -293,6 +293,20 @@ class DownloadItemStatus extends StatelessWidget {
                 ),
               ],
             ),
+            if ((currentItem.errorMessage ?? '').trim().isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                currentItem.errorMessage!.trim(),
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: Theme.of(context).brightness == Brightness.dark
+                      ? const Color(0xFFFCA5A5)
+                      : const Color(0xFFB91C1C),
+                ),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ],
             const SizedBox(height: 8),
             Row(
               children: [

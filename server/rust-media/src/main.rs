@@ -52,6 +52,7 @@ async fn main() {
             Duration::from_secs(config.info_cache_ttl_secs),
             config.info_cache_max_entries,
         ),
+        download_cache: InfoCache::new(download_ttl, 64),
         jobs: DownloadJobStore::new(),
         health_cache: RwLock::new(None),
         config,

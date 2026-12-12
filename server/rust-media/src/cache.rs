@@ -55,4 +55,9 @@ impl InfoCache {
         }
         map.insert(key, (now, value));
     }
+
+    pub fn remove(&self, key: &str) {
+        let mut map = self.entries.lock().expect("info cache mutex poisoned");
+        map.remove(key);
+    }
 }

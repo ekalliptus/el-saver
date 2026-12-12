@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -8,6 +9,7 @@ import 'package:el_saver/src/features/social_videos_downloader/domain/entities/v
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../../../../core/helpers/video_thumbnail.dart';
+import '../../../../../core/services/download_foreground_service.dart';
 import '../../../../../core/services/local_notification_service.dart';
 
 import '../../../../../core/error/failure.dart';
@@ -154,173 +156,196 @@ class DownloaderBloc extends Bloc<DownloaderEvent, DownloaderState> {
         .downloadProgress(initialPath, videoTitle, 0);
     emit(DownloaderSaveVideoLoading(path: initialPath));
 
-    final resolution = await resolveMediaUseCase(ResolveMediaParams(
-      sourceUrl: event.video.srcUrl,
-      option: selectedVideoLink,
-      cancelToken: cancelToken,
-    ));
+    String activePath = initialPath;
+    await DownloadForegroundService.instance.start(videoTitle);
+    try {
+      final resolution = await resolveMediaUseCase(ResolveMediaParams(
+        sourceUrl: event.video.srcUrl,
+        option: selectedVideoLink,
+        cancelToken: cancelToken,
+      ));
 
-    if (cancelToken.isCancelled) {
-      _cancelTokens.remove(initialPath);
-      return;
-    }
-
-    String? resolutionError;
-    dynamic resolved;
-    resolution.fold(
-      (failure) => resolutionError = failure.message,
-      (media) => resolved = media,
-    );
-    if (resolved == null) {
-      _cancelTokens.remove(initialPath);
-      final message = resolutionError ?? AppStrings.failedToPrepareMedia;
-      _patchItemByPath(
-        initialPath,
-        (d) => d.copyWith(
-          status: DownloadStatus.error,
-          progress: 0.0,
-        ),
-      );
-      await _saveDownloadHistory();
-      LocalNotificationService.instance
-          .downloadFailed(initialPath, videoTitle, message);
-      emit(DownloaderSaveVideoFailure(message));
-      return;
-    }
-
-    final selectedLink = resolved.url as String;
-    final path = await _getPathById(
-      event.video.rId,
-      optionId: selectedVideoLink.id,
-      quality: selectedVideoLink.quality,
-      extension: resolved.extension as String,
-    );
-
-    if (path != initialPath && _cancelTokens.containsKey(path)) {
-      _cancelTokens.remove(initialPath);
-      _removeItemByPath(initialPath);
-      await _saveDownloadHistory();
-      LocalNotificationService.instance.cancelDownload(initialPath);
-      return;
-    }
-
-    if (path != initialPath) {
-      _cancelTokens.remove(initialPath);
-      _cancelTokens[path] = cancelToken;
-      _migrateItemPath(
-        fromPath: initialPath,
-        toPath: path,
-        selectedLink: selectedLink,
-      );
-      await _saveDownloadHistory();
-      LocalNotificationService.instance.cancelDownload(initialPath);
-      LocalNotificationService.instance.downloadProgress(path, videoTitle, 0);
-      emit(DownloaderSaveVideoLoading(path: path));
-    } else {
-      _patchItemByPath(path, (d) => d.copyWith(selectedLink: selectedLink));
-      await _saveDownloadHistory();
-    }
-
-    // Progress callback - no broken checks, just throttle by time
-    DateTime? lastProgressUpdate;
-    int lastNotifiedPercent = -1;
-    void onProgressUpdate(int received, int total) {
-      if (total > 0) {
-        final now = DateTime.now();
-        if (lastProgressUpdate != null &&
-            now.difference(lastProgressUpdate!).inMilliseconds < 200) {
-          return;
-        }
-        lastProgressUpdate = now;
-
-        double progress = (received / total) * 100;
-        progress = progress.clamp(1.0, 99.0);
-
-        // Look the item up by path every time: the list can be reloaded or
-        // mutated (history reload, delete) while this download runs, so a
-        // captured index would go stale.
-        _patchItemByPath(
-          path,
-          (d) => d.copyWith(
-            status: DownloadStatus.downloading,
-            progress: progress,
-          ),
-        );
-
-        // Tray notification only on whole-percent changes: posting per
-        // network chunk would spam NotificationManager.
-        final pct = progress.toInt();
-        if (pct != lastNotifiedPercent) {
-          lastNotifiedPercent = pct;
-          LocalNotificationService.instance
-              .downloadProgress(path, videoTitle, pct);
-        }
-
-        if (progress % 10 < 1) {
-          _saveDownloadHistory();
-        }
-
-        emit(DownloaderSaveVideoProgress(progress: progress, path: path));
+      if (cancelToken.isCancelled) {
+        return;
       }
-    }
 
-    SaveVideoParams params = SaveVideoParams(
-      savePath: path,
-      videoLink: selectedLink,
-      cancelToken: cancelToken,
-      onReceiveProgress: onProgressUpdate,
-    );
-
-    final result = await saveVideoUseCase.call(params);
-    _cancelTokens.remove(path);
-
-    result.fold(
-      (failure) {
-        // Don't mark as error if it was cancelled (paused)
-        if (cancelToken.isCancelled) return;
-
+      String? resolutionError;
+      dynamic resolved;
+      resolution.fold(
+        (failure) => resolutionError = failure.message,
+        (media) => resolved = media,
+      );
+      if (resolved == null) {
+        final message = resolutionError ?? AppStrings.failedToPrepareMedia;
         _patchItemByPath(
-          path,
+          initialPath,
           (d) => d.copyWith(
             status: DownloadStatus.error,
             progress: 0.0,
+            errorMessage: message,
           ),
         );
-        _saveDownloadHistory();
+        await _saveDownloadHistory();
         LocalNotificationService.instance
-            .downloadFailed(path, videoTitle, failure.message);
-        emit(DownloaderSaveVideoFailure(failure.message));
-      },
-      (right) async {
-        // Mark success immediately so the item appears without waiting on the
-        // (slow) thumbnail generation, then backfill the thumbnail after.
+            .downloadFailed(initialPath, videoTitle, message);
+        emit(DownloaderSaveVideoFailure(message));
+        return;
+      }
+
+      final selectedLink = resolved.url as String;
+      final path = await _getPathById(
+        event.video.rId,
+        optionId: selectedVideoLink.id,
+        quality: selectedVideoLink.quality,
+        extension: resolved.extension as String,
+      );
+
+      if (path != initialPath && _cancelTokens.containsKey(path)) {
+        _removeItemByPath(initialPath);
+        await _saveDownloadHistory();
+        LocalNotificationService.instance.cancelDownload(initialPath);
+        return;
+      }
+
+      if (path != initialPath) {
+        if (identical(_cancelTokens[initialPath], cancelToken)) {
+          _cancelTokens.remove(initialPath);
+        }
+        _cancelTokens[path] = cancelToken;
+        activePath = path;
+        _migrateItemPath(
+          fromPath: initialPath,
+          toPath: path,
+          selectedLink: selectedLink,
+        );
+        await _saveDownloadHistory();
+        LocalNotificationService.instance.cancelDownload(initialPath);
+        LocalNotificationService.instance.downloadProgress(path, videoTitle, 0);
+        emit(DownloaderSaveVideoLoading(path: path));
+      } else {
         _patchItemByPath(
           path,
-          (d) => d.copyWith(
-            status: DownloadStatus.success,
-            progress: 100.0,
-          ),
+          (d) => d.copyWith(selectedLink: selectedLink, clearError: true),
         );
-        _saveDownloadHistory();
-        LocalNotificationService.instance.downloadCompleted(path, videoTitle);
-        emit(DownloaderSaveVideoSuccess(message: right, path: path));
+        await _saveDownloadHistory();
+      }
 
-        if (_isVideoPath(path)) {
-          final thumbPath = await _generateThumbnail(path);
-          if (thumbPath != null) {
-            final i = newDownloads.indexWhere((d) => d.path == path);
-            if (i != -1) {
-              newDownloads[i] =
-                  newDownloads[i].copyWith(thumbnailPath: thumbPath);
-              await _saveDownloadHistory();
-              // Refresh via a fresh event (not emit) — this callback runs after
-              // the handler's emitter has completed, so emitting here throws.
-              add(LoadDownloadHistory());
+      // Progress callback - no broken checks, just throttle by time
+      DateTime? lastProgressUpdate;
+      int lastNotifiedPercent = -1;
+      void onProgressUpdate(int received, int total) {
+        if (total > 0) {
+          final now = DateTime.now();
+          if (lastProgressUpdate != null &&
+              now.difference(lastProgressUpdate!).inMilliseconds < 200) {
+            return;
+          }
+          lastProgressUpdate = now;
+
+          double progress = (received / total) * 100;
+          progress = progress.clamp(1.0, 99.0);
+
+          // Look the item up by path every time: the list can be reloaded or
+          // mutated (history reload, delete) while this download runs, so a
+          // captured index would go stale.
+          _patchItemByPath(
+            path,
+            (d) => d.copyWith(
+              status: DownloadStatus.downloading,
+              progress: progress,
+            ),
+          );
+
+          // Tray notification only on whole-percent changes: posting per
+          // network chunk would spam NotificationManager.
+          final pct = progress.toInt();
+          if (pct != lastNotifiedPercent) {
+            lastNotifiedPercent = pct;
+            LocalNotificationService.instance
+                .downloadProgress(path, videoTitle, pct);
+          }
+
+          if (progress % 10 < 1) {
+            _saveDownloadHistory();
+          }
+
+          emit(DownloaderSaveVideoProgress(progress: progress, path: path));
+        }
+      }
+
+      SaveVideoParams params = SaveVideoParams(
+        savePath: path,
+        videoLink: selectedLink,
+        cancelToken: cancelToken,
+        onReceiveProgress: onProgressUpdate,
+      );
+
+      final result = await saveVideoUseCase.call(params);
+      if (identical(_cancelTokens[path], cancelToken)) {
+        _cancelTokens.remove(path);
+      }
+
+      result.fold(
+        (failure) {
+          // Don't mark as error if it was cancelled (paused)
+          if (cancelToken.isCancelled) return;
+
+          _patchItemByPath(
+            path,
+            (d) => d.copyWith(
+              status: DownloadStatus.error,
+              progress: 0.0,
+              errorMessage: failure.message,
+            ),
+          );
+          _saveDownloadHistory();
+          LocalNotificationService.instance
+              .downloadFailed(path, videoTitle, failure.message);
+          emit(DownloaderSaveVideoFailure(failure.message));
+        },
+        (right) async {
+          // Mark success immediately so the item appears without waiting on the
+          // (slow) thumbnail generation, then backfill the thumbnail after.
+          _patchItemByPath(
+            path,
+            (d) => d.copyWith(
+              status: DownloadStatus.success,
+              progress: 100.0,
+              clearError: true,
+            ),
+          );
+          _saveDownloadHistory();
+          LocalNotificationService.instance
+              .downloadCompleted(path, videoTitle);
+          emit(DownloaderSaveVideoSuccess(message: right, path: path));
+
+          if (_isVideoPath(path)) {
+            final thumbPath = await _generateThumbnail(path);
+            if (thumbPath != null) {
+              final i = newDownloads.indexWhere((d) => d.path == path);
+              if (i != -1) {
+                newDownloads[i] =
+                    newDownloads[i].copyWith(thumbnailPath: thumbPath);
+                await _saveDownloadHistory();
+                // Refresh via a fresh event (not emit) — this callback runs after
+                // the handler's emitter has completed, so emitting here throws.
+                add(LoadDownloadHistory());
+              }
             }
           }
-        }
-      },
-    );
+        },
+      );
+    } finally {
+      if (identical(_cancelTokens[initialPath], cancelToken)) {
+        _cancelTokens.remove(initialPath);
+      }
+      if (identical(_cancelTokens[activePath], cancelToken)) {
+        _cancelTokens.remove(activePath);
+      }
+      if (_cancelTokens.isEmpty) {
+        unawaited(DownloadForegroundService.instance.stop());
+      }
+    }
   }
 
   Future<String?> _generateThumbnail(String videoPath) async {
@@ -522,6 +547,9 @@ class DownloaderBloc extends Bloc<DownloaderEvent, DownloaderState> {
       // Cancel the actual HTTP request
       _cancelTokens[event.path]?.cancel("Paused by user");
       _cancelTokens.remove(event.path);
+      if (_cancelTokens.isEmpty) {
+        unawaited(DownloadForegroundService.instance.stop());
+      }
 
       _patchItemByPath(
           event.path, (d) => d.copyWith(status: DownloadStatus.paused));
@@ -577,6 +605,9 @@ class DownloaderBloc extends Bloc<DownloaderEvent, DownloaderState> {
         if (item.status == DownloadStatus.downloading) {
           _cancelTokens[event.path]?.cancel("Deleted by user");
           _cancelTokens.remove(event.path);
+          if (_cancelTokens.isEmpty) {
+            unawaited(DownloadForegroundService.instance.stop());
+          }
           LocalNotificationService.instance.cancelDownload(event.path);
         }
 
@@ -612,8 +643,12 @@ class DownloaderBloc extends Bloc<DownloaderEvent, DownloaderState> {
         return;
       }
 
-      _patchItemByPath(event.path,
-          (d) => d.copyWith(status: DownloadStatus.downloading, progress: 0.0));
+      _patchItemByPath(
+          event.path,
+          (d) => d.copyWith(
+              status: DownloadStatus.downloading,
+              progress: 0.0,
+              clearError: true));
       await _saveDownloadHistory();
 
       add(DownloaderSaveVideo(video: item.video, selectedLink: option));
