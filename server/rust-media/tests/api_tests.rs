@@ -2525,6 +2525,8 @@ async fn async_download_job_reuses_cached_file_and_deduplicates_inflight_jobs() 
             json!({"url": "https://www.bilibili.tv/en/video/4801896785779200", "quality": "532", "mode": "video"}),
         )),
     );
+    let r1 = r1.unwrap();
+    let r2 = r2.unwrap();
     assert_eq!(r1.status(), StatusCode::ACCEPTED);
     assert_eq!(r2.status(), StatusCode::ACCEPTED);
     let j1 = json_body(r1).await;
