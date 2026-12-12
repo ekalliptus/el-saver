@@ -23,8 +23,8 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
       bottomNavigationBar: widget.embedded
           ? null
           : DownloaderBottomAppBar(
-              onAccountsPressed: () {
-                Navigator.of(context).pushNamed(Routes.accounts);
+              onSettingsPressed: () {
+                Navigator.of(context).pushNamed(Routes.settings);
               },
               onStatusPressed: () {
                 Navigator.of(context).pushNamed(Routes.whatsappStatus);

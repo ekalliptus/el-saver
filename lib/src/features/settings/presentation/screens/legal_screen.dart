@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../../../core/utils/app_colors.dart';
 
-/// Privacy Policy + Terms of Service, shown from the Accounts screen.
+/// Privacy Policy and Terms of Service, opened from Settings.
 class LegalScreen extends StatelessWidget {
   /// initialTab: 0 = Privacy Policy, 1 = Terms of Service
   final int initialTab;
@@ -38,7 +38,7 @@ class LegalScreen extends StatelessWidget {
             ],
           ),
         ),
-        body: TabBarView(
+        body: const TabBarView(
           children: [
             _LegalBody(sections: _privacySections),
             _LegalBody(sections: _termsSections),
@@ -105,18 +105,14 @@ const List<_Section> _privacySections = [
   ),
   _Section(
     "Data yang Diproses",
-    "• Tautan (URL) yang Anda tempel: diproses untuk mengambil media, tidak disimpan permanen.\n"
-        "• Cookies login (opsional): jika Anda login ke sebuah platform lewat fitur Akun & Cookies, "
-        "cookies tersebut disimpan TERENKRIPSI di perangkat Anda dan disinkronkan ke server unduhan "
-        "milik kami semata-mata untuk mengakses konten yang memerlukan autentikasi.\n"
-        "• File hasil unduhan: disimpan di penyimpanan/galeri perangkat Anda sendiri.",
+    "• Tautan (URL) yang Anda tempel: diproses untuk mengambil alamat media dan tidak disimpan secara permanen.\n"
+        "• Preferensi aplikasi: setelan tema, bahasa, kualitas default, dan notifikasi disimpan secara lokal di perangkat Anda.\n"
+        "• File hasil unduhan: disimpan langsung di penyimpanan/galeri perangkat Anda sendiri.",
   ),
   _Section(
-    "Cookies & Login Platform",
-    "Fitur Akun & Cookies memungkinkan Anda login ke YouTube (& YouTube Music), Instagram (& Threads), "
-        "Facebook, Twitter/X, TikTok, dan Bilibili. Cookies hanya digunakan untuk mengunduh konten "
-        "yang membutuhkan sesi login. Anda dapat logout kapan saja untuk menghapus cookies dari "
-        "perangkat dan server.",
+    "Akses Tanpa Login Pengguna",
+    "EL-Saver tidak meminta pengguna login akun media sosial ataupun menyimpan cookie pribadi pengguna di perangkat. "
+        "Konten yang membutuhkan izin akun khusus atau bersifat privat tidak dapat diunduh melalui aplikasi.",
   ),
   _Section(
     "Iklan & Analitik",
@@ -130,8 +126,8 @@ const List<_Section> _privacySections = [
   ),
   _Section(
     "Hak Anda",
-    "Anda dapat menghapus data lokal kapan saja dengan logout, menghapus riwayat unduhan, atau "
-        "menghapus (uninstall) aplikasi. Untuk pertanyaan privasi, hubungi pengembang.",
+    "Anda dapat menghapus data lokal kapan saja dengan menghapus riwayat unduhan, membersihkan cache di Pengaturan, "
+        "atau menghapus (uninstall) aplikasi. Untuk pertanyaan privasi, hubungi pengembang.",
   ),
 ];
 

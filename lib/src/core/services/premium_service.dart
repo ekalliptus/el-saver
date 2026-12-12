@@ -71,8 +71,10 @@ class PremiumService extends ChangeNotifier {
   bool _isPremium = false;
   String? _deviceId;
   String? _licenseKey;
+  DateTime? _expiresAt;
 
   bool get isPremium => _isPremium;
+  DateTime? get expiresAt => _expiresAt;
 
   void _setPremium(bool value) {
     if (_isPremium != value) {
@@ -85,8 +87,10 @@ class PremiumService extends ChangeNotifier {
     await _writeKey(_licenseStorageKey, key);
     if (expiresAtRaw != null && expiresAtRaw.isNotEmpty) {
       await _writeKey(_expiresAtStorageKey, expiresAtRaw);
+      _expiresAt = DateTime.tryParse(expiresAtRaw)?.toUtc();
     } else {
       await _deleteKey(_expiresAtStorageKey);
+      _expiresAt = null;
     }
     _licenseKey = key;
     _setPremium(true);
@@ -96,6 +100,7 @@ class PremiumService extends ChangeNotifier {
     await _deleteKey(_licenseStorageKey);
     await _deleteKey(_expiresAtStorageKey);
     _licenseKey = null;
+    _expiresAt = null;
     _setPremium(false);
   }
 
@@ -108,9 +113,11 @@ class PremiumService extends ChangeNotifier {
         if (parsedExpiry == null || !parsedExpiry.toUtc().isAfter(_clock())) {
           await _clearEntitlement();
         } else {
+          _expiresAt = parsedExpiry.toUtc();
           _isPremium = true;
         }
       } else {
+        _expiresAt = null;
         _isPremium = _licenseKey != null;
       }
       _deviceId = await _resolveDeviceId();

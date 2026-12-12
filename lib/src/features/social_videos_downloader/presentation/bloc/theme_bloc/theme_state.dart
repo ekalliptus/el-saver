@@ -6,13 +6,9 @@ class ThemeState {
 
   const ThemeState(this.themeData);
 
-  static ThemeState get darkTheme => ThemeState(getAppTheme(true).copyWith(
-        colorScheme: const ColorScheme.dark(),
-      ));
+  static ThemeState get darkTheme => ThemeState(getAppTheme(true));
 
-  static ThemeState get lightTheme => ThemeState(getAppTheme(false).copyWith(
-        colorScheme: const ColorScheme.light(),
-      ));
+  static ThemeState get lightTheme => ThemeState(getAppTheme(false));
 
   static ThemeData getAppTheme(bool isDark) {
     final primary =

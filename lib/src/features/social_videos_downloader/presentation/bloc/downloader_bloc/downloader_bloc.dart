@@ -9,6 +9,7 @@ import 'package:el_saver/src/features/social_videos_downloader/domain/entities/v
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../../../../core/helpers/video_thumbnail.dart';
+import '../../../../../core/services/app_settings_service.dart';
 import '../../../../../core/services/download_foreground_service.dart';
 import '../../../../../core/services/local_notification_service.dart';
 
@@ -53,6 +54,7 @@ class DownloaderBloc extends Bloc<DownloaderEvent, DownloaderState> {
     on<DownloaderResumeVideo>(_resumeVideo);
     on<DownloaderDeleteDownload>(_deleteDownload);
     on<DownloaderRetryDownload>(_retryDownload);
+    on<DownloaderClearHistory>(_clearDownloadHistory);
 
     add(LoadDownloadHistory());
   }
@@ -321,6 +323,11 @@ class DownloaderBloc extends Bloc<DownloaderEvent, DownloaderState> {
           LocalNotificationService.instance
               .downloadCompleted(path, videoTitle);
           emit(DownloaderSaveVideoSuccess(message: right, path: path));
+
+          if (AppSettingsService.instance.autoSaveToGallery &&
+              (_isVideoPath(path) || _isImagePath(path))) {
+            unawaited(_autoSaveMediaToGallery(path));
+          }
 
           if (_isVideoPath(path)) {
             final thumbPath = await _generateThumbnail(path);
@@ -629,6 +636,84 @@ class DownloaderBloc extends Bloc<DownloaderEvent, DownloaderState> {
     } catch (e) {
       emit(DownloaderSaveVideoFailure(
           "Failed to delete download: ${e.toString()}"));
+    }
+  }
+
+  Future<void> _autoSaveMediaToGallery(String path) async {
+    try {
+      await DirHelper.saveMediaToGallery(path);
+    } catch (_) {
+      // Keep download completion intact if gallery permission or save fails.
+    }
+  }
+
+  Future<void> _clearDownloadHistory(
+    DownloaderClearHistory event,
+    Emitter<DownloaderState> emit,
+  ) async {
+    try {
+      final tokens = Map<String, CancelToken>.from(_cancelTokens);
+      _cancelTokens.clear();
+      for (final token in tokens.values) {
+        token.cancel('Cleared by user');
+      }
+      unawaited(DownloadForegroundService.instance.stop());
+
+      final trackedItems = [...newDownloads];
+      for (final item in trackedItems) {
+        LocalNotificationService.instance.cancelDownload(item.path);
+      }
+
+      newDownloads.clear();
+      if (event.deleteFiles) {
+        for (final item in trackedItems) {
+          final file = File(item.path);
+          if (file.existsSync()) {
+            await file.delete();
+          }
+          if (item.thumbnailPath != null && item.thumbnailPath!.isNotEmpty) {
+            final thumb = File(item.thumbnailPath!);
+            if (thumb.existsSync()) {
+              await thumb.delete();
+            }
+          }
+        }
+        for (final oldItem in oldDownloads) {
+          final file = File(oldItem.path);
+          if (file.existsSync()) {
+            await file.delete();
+          }
+          if (oldItem.thumbnailPath != null &&
+              oldItem.thumbnailPath!.isNotEmpty) {
+            final thumb = File(oldItem.thumbnailPath!);
+            if (thumb.existsSync()) {
+              await thumb.delete();
+            }
+          }
+        }
+        oldDownloads.clear();
+        try {
+          final appPath = await DirHelper.getAppPath();
+          final dir = Directory(appPath);
+          if (dir.existsSync()) {
+            await for (final entry in dir.list()) {
+              if (entry is File && _isSupportedMediaPath(entry.path)) {
+                await entry.delete();
+              }
+            }
+          }
+        } catch (_) {}
+      }
+
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_downloadHistoryKey);
+      emit(const DownloadHistoryLoaded(downloads: []));
+      if (event.deleteFiles) {
+        emit(const OldDownloadsLoadingSuccess(downloads: []));
+      }
+    } catch (e) {
+      emit(DownloaderSaveVideoFailure(
+          'Failed to clear downloads: ${e.toString()}'));
     }
   }
 

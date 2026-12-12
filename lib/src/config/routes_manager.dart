@@ -1,14 +1,8 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_bloc/flutter_bloc.dart';
-import 'package:get_it/get_it.dart';
 import 'dart:developer' as developer;
 
-import '../core/utils/app_constants.dart';
-import '../features/cookie_auth/presentation/bloc/account_bloc.dart';
-import '../features/cookie_auth/presentation/bloc/account_event.dart';
-import '../features/cookie_auth/presentation/screens/accounts_screen.dart';
-import '../features/cookie_auth/presentation/screens/legal_screen.dart';
-import '../features/cookie_auth/presentation/screens/webview_login_screen.dart';
+import '../features/settings/presentation/screens/legal_screen.dart';
+import '../features/settings/presentation/screens/settings_screen.dart';
 import '../features/social_videos_downloader/presentation/screens/downloads_screen.dart';
 import '../features/social_videos_downloader/presentation/widgets/downloads_screen/view_video_screen.dart';
 import '../features/shell/main_shell_screen.dart';
@@ -29,8 +23,7 @@ class Routes {
   static const String downloads = "/downloads";
   static const String viewVideo = "/viewVideo";
   static const String permissionSetup = "/permissionSetup";
-  static const String accounts = "/accounts";
-  static const String webviewLogin = "/webviewLogin";
+  static const String settings = "/settings";
   static const String legal = "/legal";
   static const String whatsappStatus = "/whatsappStatus";
   static const String premiumPurchase = "/premiumPurchase";
@@ -84,24 +77,9 @@ class AppRounter {
             name: 'AppRouter');
         return MaterialPageRoute(
             builder: (context) => const PermissionSetupScreen());
-      case Routes.accounts:
+      case Routes.settings:
         return MaterialPageRoute(
-          // .value: the bloc is an app-lifetime singleton; a create-based
-          // BlocProvider would CLOSE it when this route pops, breaking the
-          // next visit (closed bloc -> blank screen).
-          builder: (context) => BlocProvider<AccountBloc>.value(
-            value: GetIt.I<AccountBloc>()..add(LoadAccounts()),
-            child: const AccountsScreen(),
-          ),
-        );
-      case Routes.webviewLogin:
-        final platform = setting.arguments as SocialPlatform;
-        return MaterialPageRoute(
-          builder: (context) => BlocProvider<AccountBloc>.value(
-            value: GetIt.I<AccountBloc>(),
-            child: WebViewLoginScreen(platform: platform),
-          ),
-        );
+            builder: (context) => const SettingsScreen());
       case Routes.legal:
         final tab = setting.arguments is int ? setting.arguments as int : 0;
         return MaterialPageRoute(

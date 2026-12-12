@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:el_saver/src/container_injector.dart' show sl;
 import 'package:el_saver/src/core/media_query.dart';
 import 'package:el_saver/src/core/services/app_readiness.dart';
+import 'package:el_saver/src/core/services/app_settings_service.dart';
 import 'package:el_saver/src/core/services/interstitial_ad_service.dart';
 import 'package:el_saver/src/core/services/premium_service.dart';
 import 'package:el_saver/src/core/services/share_intent_service.dart';
@@ -79,6 +80,7 @@ class _DownloaderScreenBodyState extends State<DownloaderScreenBody> {
   void _handleSharedUrl(String url) {
     if (!mounted || url.isEmpty) return;
     videoLinkController.text = url;
+    if (!AppSettingsService.instance.autoFetchSharedLinks) return;
     final bloc = context.read<DownloaderBloc>();
     if (bloc.state is DownloaderGetVideoLoading) return;
     bloc.add(DownloaderGetVideo(url));
@@ -160,47 +162,36 @@ class _DownloaderScreenBodyState extends State<DownloaderScreenBody> {
     }());
   }
 
-  Future<void> _showLoginRequired(
+  Future<void> _showRestrictedContentNotice(
       BuildContext context, DownloaderAuthRequired state) async {
     final platformName = DownloadItem.platformNameOf(state.platform);
-    final login = await showDialog<bool>(
+    await showDialog<void>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        icon: const Icon(Icons.lock_person_outlined, size: 40),
-        title: Text(AppStrings.loginRequiredTitle(platformName)),
+        icon: const Icon(Icons.lock_outline_rounded, size: 40),
+        title: Text(AppStrings.restrictedContentTitle(platformName)),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(AppStrings.loginRequiredExplanation(platformName)),
+            Text(AppStrings.restrictedContentExplanation(platformName)),
             const SizedBox(height: 12),
-            Text(AppStrings.loginRequiredInstruction(platformName)),
+            Text(AppStrings.restrictedContentHint),
             const SizedBox(height: 12),
-            Text(state.message,
-                style: Theme.of(dialogContext).textTheme.bodySmall),
+            Text(
+              state.message,
+              style: Theme.of(dialogContext).textTheme.bodySmall,
+            ),
           ],
         ),
         actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: Text(AppStrings.notNow),
-          ),
-          FilledButton.icon(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            icon: const Icon(Icons.login, size: 18),
-            label: Text(AppStrings.loginToPlatform(platformName)),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: Text(AppStrings.settingsOk),
           ),
         ],
       ),
     );
-    if (login != true || !context.mounted) return;
-    final success = await Navigator.of(context).pushNamed(
-      Routes.webviewLogin,
-      arguments: state.platform,
-    );
-    if (success == true && context.mounted) {
-      context.read<DownloaderBloc>().add(DownloaderGetVideo(state.sourceUrl));
-    }
   }
 
   Future<void> _loadBannerAd() async {
@@ -284,7 +275,7 @@ class _DownloaderScreenBodyState extends State<DownloaderScreenBody> {
                 buildToast(msg: state.message, type: ToastType.error);
               }
               if (state is DownloaderAuthRequired) {
-                _showLoginRequired(context, state);
+                _showRestrictedContentNotice(context, state);
               }
               if (state is DownloaderGetVideoSuccess &&
                   state.video.videoLinks.isEmpty) {

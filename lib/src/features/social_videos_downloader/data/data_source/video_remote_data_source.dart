@@ -7,6 +7,7 @@ import 'dart:io';
 import '../../../../core/error/failure.dart';
 import '../../domain/entities/download_item.dart';
 import '../../../../core/helpers/dio_helper.dart';
+import '../../../../core/services/app_settings_service.dart';
 import '../../../../core/services/share_intent_service.dart';
 import '../../../../core/utils/app_constants.dart';
 import '../../../../core/utils/app_strings.dart';
@@ -235,7 +236,8 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
       return [tikwm, ...cobalt, ytSequential];
     }
     if (_isYoutubeUrl(url)) {
-      if (youtubeDirectExtractor != null) {
+      if (youtubeDirectExtractor != null &&
+          AppSettingsService.instance.directYoutubeExtraction) {
         return [
           () => youtubeDirectExtractor!.extractVideo(url),
           ytSequential,
@@ -360,7 +362,7 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
           const Duration(seconds: ApiConfig.cobaltReceiveTimeoutSeconds),
       data: {
         "url": videoLink,
-        "videoQuality": ApiConfig.videoQuality,
+        "videoQuality": AppSettingsService.instance.defaultQuality.cobaltQuality,
         "filenameStyle": "basic",
         "downloadMode": "auto",
       },
@@ -425,7 +427,9 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
   /// Resolve an audio-only URL on demand (direct YouTube first, then yt-dlp).
   @override
   Future<String> getAudioUrl(String videoLink, {CancelToken? cancelToken}) async {
-    if (youtubeDirectExtractor != null && _isYoutubeUrl(videoLink)) {
+    if (youtubeDirectExtractor != null &&
+        _isYoutubeUrl(videoLink) &&
+        AppSettingsService.instance.directYoutubeExtraction) {
       try {
         final resolved = await youtubeDirectExtractor!.resolveMedia(
           videoLink,
@@ -852,7 +856,9 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
       );
     }
 
-    if (youtubeDirectExtractor != null && _isYoutubeUrl(sourceUrl)) {
+    if (youtubeDirectExtractor != null &&
+        _isYoutubeUrl(sourceUrl) &&
+        AppSettingsService.instance.directYoutubeExtraction) {
       try {
         return await youtubeDirectExtractor!.resolveMedia(
           sourceUrl,
@@ -881,7 +887,8 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
     final data = await _downloadViaYtdlpJob(
       payload: {
         "url": sourceUrl,
-        "quality": option.height?.toString() ?? ApiConfig.videoQuality,
+        "quality": option.height?.toString() ??
+            AppSettingsService.instance.defaultQuality.ytdlpQuality,
         "mode": option.mode,
       },
       cancelToken: cancelToken,
@@ -932,7 +939,7 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
       receiveTimeout: const Duration(seconds: 210),
       data: {
         "url": videoLink,
-        "quality": ApiConfig.videoQuality,
+        "quality": AppSettingsService.instance.defaultQuality.ytdlpQuality,
       },
     );
 

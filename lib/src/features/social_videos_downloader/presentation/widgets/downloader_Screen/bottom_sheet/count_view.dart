@@ -6,6 +6,7 @@ import 'package:intl/intl.dart';
 
 import '../../../../../../core/utils/app_colors.dart';
 import '../../../../../../core/utils/app_constants.dart';
+import '../../../../../../core/services/app_settings_service.dart';
 import '../../../../../../core/utils/app_strings.dart';
 
 class CountView extends StatelessWidget {
@@ -63,10 +64,14 @@ class BottomSheetCountItemsState extends State<BottomSheetCountItems> {
       final preferAudio =
           DownloadItem.detectPlatform(widget.videoData.srcUrl) ==
               SocialPlatform.youtubeMusic;
-      var defaultIndex = links.indexWhere(
-        (l) => preferAudio ? l.isAudio : !l.isAudio,
+      final preferred = AppSettingsService.instance.pickPreferredLink(
+        links,
+        preferAudio: preferAudio,
       );
-      if (defaultIndex < 0) defaultIndex = 0;
+      var defaultIndex = links.indexOf(preferred);
+      if (defaultIndex < 0 || defaultIndex >= uniqueQualityNames.length) {
+        defaultIndex = 0;
+      }
       selectedQuality = uniqueQualityNames[defaultIndex];
       // Push the default to the parent so Download works without opening the
       // dropdown first.

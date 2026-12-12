@@ -20,7 +20,7 @@ class FloatingNavBar extends StatelessWidget {
     Icons.home_rounded,
     Icons.download_rounded,
     Icons.photo_library_rounded,
-    Icons.person_rounded,
+    Icons.settings_rounded,
   ];
 
   @override
@@ -57,7 +57,7 @@ class FloatingNavBar extends StatelessWidget {
               AppStrings.tabHome,
               AppStrings.downloads,
               AppStrings.tabStatus,
-              AppStrings.tabAccounts,
+              AppStrings.tabSettings,
             ][i];
             return Expanded(
               child: GestureDetector(

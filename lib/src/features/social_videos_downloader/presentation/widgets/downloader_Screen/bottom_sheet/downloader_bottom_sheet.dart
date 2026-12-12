@@ -13,6 +13,7 @@ import '../../../../../../config/routes_manager.dart';
 import '../../../bloc/downloader_bloc/downloader_bloc.dart';
 import 'bottom_sheet_header.dart';
 import 'count_view.dart';
+import '../../../../../../core/services/app_settings_service.dart';
 import '../../../../../../core/services/interstitial_ad_service.dart';
 
 /// Opens a single bottom sheet that shows a shimmer skeleton while the fetch
@@ -84,16 +85,11 @@ class _QualityPicker extends StatefulWidget {
 }
 
 class _QualityPickerState extends State<_QualityPicker> {
-  late VideoLink _selected = () {
-    final links = widget.video.videoLinks;
-    final preferAudio =
-        DownloadItem.detectPlatform(widget.video.srcUrl) ==
-            SocialPlatform.youtubeMusic;
-    return links.firstWhere(
-      (link) => preferAudio ? link.isAudio : !link.isAudio,
-      orElse: () => links.first,
-    );
-  }();
+  late VideoLink _selected = AppSettingsService.instance.pickPreferredLink(
+    widget.video.videoLinks,
+    preferAudio: DownloadItem.detectPlatform(widget.video.srcUrl) ==
+        SocialPlatform.youtubeMusic,
+  );
 
   @override
   Widget build(BuildContext context) {

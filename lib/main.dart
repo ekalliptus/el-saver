@@ -8,6 +8,7 @@ import 'package:el_saver/src/container_injector.dart';
 import 'package:el_saver/src/my_app.dart';
 import 'package:el_saver/src/core/services/premium_service.dart';
 import 'package:el_saver/src/core/services/interstitial_ad_service.dart';
+import 'package:el_saver/src/core/services/app_settings_service.dart';
 import 'package:el_saver/src/core/services/language_service.dart';
 import 'package:el_saver/src/core/services/push_notification_service.dart';
 import 'package:el_saver/src/core/services/local_notification_service.dart';
@@ -35,6 +36,7 @@ void main() async {
   initApp();
   Bloc.observer = MyBlockObserver();
 
+  await AppSettingsService.instance.initialize();
   await LanguageService.instance.initialize();
   await LanguageService.instance.autoDetectLanguage();
   await sl<PremiumService>().initialize();

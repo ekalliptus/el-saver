@@ -5,6 +5,7 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
 import '../utils/app_strings.dart';
 import 'app_readiness.dart';
+import 'app_settings_service.dart';
 
 /// System-tray notifications for in-app events (download progress/complete,
 /// update available). Independent of FCM — works fully offline.
@@ -58,8 +59,8 @@ class LocalNotificationService {
     String body,
     AndroidNotificationDetails details,
   ) async {
-    if (!_initialized) {
-      debugPrint('[LocalNotif] show skipped: not initialized');
+    if (!_initialized || !AppSettingsService.instance.notificationsEnabled) {
+      debugPrint('[LocalNotif] show skipped');
       return;
     }
     try {

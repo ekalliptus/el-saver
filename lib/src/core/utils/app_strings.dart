@@ -619,38 +619,34 @@ class AppStrings {
 
   // --- Downloader screen -----------------------------------------------------
 
-  static String loginRequiredTitle(String platformName) {
+  static String restrictedContentTitle(String platformName) {
     switch (_currentLanguage) {
       case SupportedLanguage.indonesian:
-        return "Login dulu ke $platformName";
+        return "Konten $platformName Dibatasi";
       case SupportedLanguage.english:
-        return "Log in to $platformName first";
+        return "$platformName Content Restricted";
     }
   }
 
-  static String loginRequiredExplanation(String platformName) {
+  static String restrictedContentExplanation(String platformName) {
     switch (_currentLanguage) {
       case SupportedLanguage.indonesian:
-        return "$platformName menolak video diambil tanpa sesi login. "
-            "Ini aturan platformnya (konten private atau pembatasan bot), "
-            "bukan gangguan di aplikasi.";
+        return "$platformName menolak pengambilan video ini karena konten "
+            "bersifat privat, khusus anggota, atau dibatasi oleh platform.";
       case SupportedLanguage.english:
-        return "$platformName refuses to fetch the video without a login "
-            "session. That's the platform's rule (private content or bot "
-            "restrictions), not a problem with the app.";
+        return "$platformName refused to fetch this video because the content "
+            "is private, members-only, or restricted by the platform.";
     }
   }
 
-  static String loginRequiredInstruction(String platformName) {
+  static String get restrictedContentHint {
     switch (_currentLanguage) {
       case SupportedLanguage.indonesian:
-        return "Login sekali lewat situs resmi $platformName di aplikasi "
-            "ini. Sesinya dipakai khusus untuk mengambil video, dan kamu "
-            "bisa logout kapan saja.";
+        return "Pastikan unggahan bersifat publik dan bukan konten privat, "
+            "lalu coba lagi beberapa saat.";
       case SupportedLanguage.english:
-        return "Log in once through the official $platformName site inside "
-            "this app. The session is only used to fetch videos, and you "
-            "can log out anytime.";
+        return "Make sure the post is public and not private, then try again "
+            "shortly.";
     }
   }
 
@@ -660,15 +656,6 @@ class AppStrings {
         return "Nanti";
       case SupportedLanguage.english:
         return "Not now";
-    }
-  }
-
-  static String loginToPlatform(String platformName) {
-    switch (_currentLanguage) {
-      case SupportedLanguage.indonesian:
-        return "Login ke $platformName";
-      case SupportedLanguage.english:
-        return "Log in to $platformName";
     }
   }
 
@@ -864,9 +851,9 @@ class AppStrings {
   static String authRequiredMessage(String platformName) {
     switch (_currentLanguage) {
       case SupportedLanguage.indonesian:
-        return "Video $platformName tidak bisa diambil karena platformnya menolak akses tanpa login (konten private atau dibatasi anti-bot). Login sekali saja, setelah itu video bisa diunduh otomatis.";
+        return "Video $platformName tidak dapat diambil karena konten bersifat privat atau dibatasi oleh platform. Pastikan tautan bersifat publik atau coba lagi beberapa saat.";
       case SupportedLanguage.english:
-        return "The video on $platformName can't be fetched because the platform refuses access without login (private content or anti-bot restrictions). Log in once, after that videos can be downloaded automatically.";
+        return "This $platformName video cannot be fetched because it is private or restricted by the platform. Make sure the link is public or try again shortly.";
     }
   }
 
@@ -888,88 +875,7 @@ class AppStrings {
     }
   }
 
-  // --- Accounts & cookies ----------------------------------------------------
-
-  static String get accountsAndCookies {
-    switch (_currentLanguage) {
-      case SupportedLanguage.indonesian:
-        return "Akun & Cookies";
-      case SupportedLanguage.english:
-        return "Accounts & Cookies";
-    }
-  }
-
-  static String get loginSuccessSynced {
-    switch (_currentLanguage) {
-      case SupportedLanguage.indonesian:
-        return "Login berhasil & cookies tersinkronisasi ke server!";
-      case SupportedLanguage.english:
-        return "Login successful & cookies synced to server!";
-    }
-  }
-
-  static String get loginSuccessLocalSyncFailed {
-    switch (_currentLanguage) {
-      case SupportedLanguage.indonesian:
-        return "Login berhasil! Cookies tersimpan lokal. (Server sync gagal)";
-      case SupportedLanguage.english:
-        return "Login successful! Cookies saved locally. (Server sync failed)";
-    }
-  }
-
-  static String get logoutSuccess {
-    switch (_currentLanguage) {
-      case SupportedLanguage.indonesian:
-        return "Logout berhasil";
-      case SupportedLanguage.english:
-        return "Logout successful";
-    }
-  }
-
-  static String get logoutLocalSyncFailed {
-    switch (_currentLanguage) {
-      case SupportedLanguage.indonesian:
-        return "Logout lokal berhasil, tapi server belum konfirmasi. Coba logout lagi nanti.";
-      case SupportedLanguage.english:
-        return "Local logout successful, but the server hasn't confirmed. Try logging out again later.";
-    }
-  }
-
-  static String get accountsInfoMessage {
-    switch (_currentLanguage) {
-      case SupportedLanguage.indonesian:
-        return "Login ke platform untuk download konten yang membutuhkan autentikasi. Cookies disimpan terenkripsi di perangkat dan disinkronkan ke server Cobalt.";
-      case SupportedLanguage.english:
-        return "Log in to platforms to download content that requires authentication. Cookies are stored encrypted on your device and synced to the Cobalt server.";
-    }
-  }
-
-  static String logoutFrom(String name) {
-    switch (_currentLanguage) {
-      case SupportedLanguage.indonesian:
-        return "Logout dari $name?";
-      case SupportedLanguage.english:
-        return "Log out from $name?";
-    }
-  }
-
-  static String get logoutConfirmContent {
-    switch (_currentLanguage) {
-      case SupportedLanguage.indonesian:
-        return "Sesi login akan dihapus dari perangkat ini dan server. Video yang sudah terunduh tidak terhapus.";
-      case SupportedLanguage.english:
-        return "Your login session will be removed from this device and the server. Already-downloaded videos will not be deleted.";
-    }
-  }
-
-  static String get logout {
-    switch (_currentLanguage) {
-      case SupportedLanguage.indonesian:
-        return "Logout";
-      case SupportedLanguage.english:
-        return "Logout";
-    }
-  }
+  // --- Legal & About ---------------------------------------------------------
 
   static String get privacyPolicy {
     switch (_currentLanguage) {
@@ -1004,33 +910,6 @@ class AppStrings {
         return "Package";
       case SupportedLanguage.english:
         return "Package";
-    }
-  }
-
-  static String get loggedIn {
-    switch (_currentLanguage) {
-      case SupportedLanguage.indonesian:
-        return "Logged in";
-      case SupportedLanguage.english:
-        return "Logged in";
-    }
-  }
-
-  static String loggedInWith(String username) {
-    switch (_currentLanguage) {
-      case SupportedLanguage.indonesian:
-        return "Logged in ($username)";
-      case SupportedLanguage.english:
-        return "Logged in ($username)";
-    }
-  }
-
-  static String get notLoggedIn {
-    switch (_currentLanguage) {
-      case SupportedLanguage.indonesian:
-        return "Belum login";
-      case SupportedLanguage.english:
-        return "Not logged in";
     }
   }
 
@@ -1680,12 +1559,12 @@ class AppStrings {
     }
   }
 
-  static String get tabAccounts {
+  static String get tabSettings {
     switch (_currentLanguage) {
       case SupportedLanguage.indonesian:
-        return "Akun";
+        return "Pengaturan";
       case SupportedLanguage.english:
-        return "Accounts";
+        return "Settings";
     }
   }
 
@@ -1812,6 +1691,629 @@ class AppStrings {
         return "Mengambil info media...";
       case SupportedLanguage.english:
         return "Fetching media info...";
+    }
+  }
+
+  // --- Settings hub ----------------------------------------------------------
+
+  static String get settingsSubtitle {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Preferensi unduhan, tampilan, penyimpanan & info aplikasi";
+      case SupportedLanguage.english:
+        return "Download preferences, display, storage & app info";
+    }
+  }
+
+  static String get settingsRefreshTooltip {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Muat ulang status";
+      case SupportedLanguage.english:
+        return "Refresh status";
+    }
+  }
+
+  static String get settingsAdsDisabledSubtitle {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Iklan dinonaktifkan di perangkat ini";
+      case SupportedLanguage.english:
+        return "Ads are disabled on this device";
+    }
+  }
+
+  static String get settingsUpgradeSubtitle {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Unduh tanpa gangguan iklan, tersedia uji coba gratis 3 hari";
+      case SupportedLanguage.english:
+        return "Download without ads, 3-day free trial available";
+    }
+  }
+
+  static String get settingsPremiumTitle {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "EL-Saver Premium";
+      case SupportedLanguage.english:
+        return "EL-Saver Premium";
+    }
+  }
+
+  static String settingsExpiresOn(String formattedDate) {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Aktif hingga $formattedDate";
+      case SupportedLanguage.english:
+        return "Active until $formattedDate";
+    }
+  }
+
+  static String get settingsManageCta {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Kelola";
+      case SupportedLanguage.english:
+        return "Manage";
+    }
+  }
+
+  static String get settingsUpgradeCta {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Upgrade";
+      case SupportedLanguage.english:
+        return "Upgrade";
+    }
+  }
+
+  static String get settingsOrderHistory {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Riwayat Transaksi";
+      case SupportedLanguage.english:
+        return "Order History";
+    }
+  }
+
+  static String get settingsSectionAppearance {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Tampilan";
+      case SupportedLanguage.english:
+        return "Appearance";
+    }
+  }
+
+  static String get settingsThemeTitle {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Tema Aplikasi";
+      case SupportedLanguage.english:
+        return "App Theme";
+    }
+  }
+
+  static String get settingsThemeDark {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Gelap";
+      case SupportedLanguage.english:
+        return "Dark";
+    }
+  }
+
+  static String get settingsThemeLight {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Terang";
+      case SupportedLanguage.english:
+        return "Light";
+    }
+  }
+
+  static String get settingsLanguageTitle {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Bahasa";
+      case SupportedLanguage.english:
+        return "Language";
+    }
+  }
+
+  static String get settingsLanguageId {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Indonesia";
+      case SupportedLanguage.english:
+        return "Indonesian";
+    }
+  }
+
+  static String get settingsLanguageEn {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Inggris";
+      case SupportedLanguage.english:
+        return "English";
+    }
+  }
+
+  static String get settingsSectionDownloader {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Unduhan & Media";
+      case SupportedLanguage.english:
+        return "Downloads & Media";
+    }
+  }
+
+  static String get settingsDefaultQualityTitle {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Kualitas Video Default";
+      case SupportedLanguage.english:
+        return "Default Video Quality";
+    }
+  }
+
+  static String get settingsDefaultQualityDesc {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Resolusi yang diprioritaskan saat mengambil video";
+      case SupportedLanguage.english:
+        return "Preferred resolution pre-selected when fetching videos";
+    }
+  }
+
+  static String get settingsQualityHighest {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Tertinggi";
+      case SupportedLanguage.english:
+        return "Highest";
+    }
+  }
+
+  static String get settingsQuality1080 {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "1080p Full HD";
+      case SupportedLanguage.english:
+        return "1080p Full HD";
+    }
+  }
+
+  static String get settingsQuality720 {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "720p HD";
+      case SupportedLanguage.english:
+        return "720p HD";
+    }
+  }
+
+  static String get settingsQuality480 {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "480p SD";
+      case SupportedLanguage.english:
+        return "480p SD";
+    }
+  }
+
+  static String get settingsQuality360 {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "360p Hemat";
+      case SupportedLanguage.english:
+        return "360p Data Saver";
+    }
+  }
+
+  static String get settingsAutoSaveGalleryTitle {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Simpan Otomatis ke Galeri";
+      case SupportedLanguage.english:
+        return "Auto-Save to Gallery";
+    }
+  }
+
+  static String get settingsAutoSaveGalleryDesc {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Salin video & foto ke album galeri EL-Saver setelah selesai";
+      case SupportedLanguage.english:
+        return "Copy videos & photos into the EL-Saver gallery album on completion";
+    }
+  }
+
+  static String get settingsAutoFetchSharedTitle {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Ambil Otomatis Tautan Masuk";
+      case SupportedLanguage.english:
+        return "Auto-Fetch Shared Links";
+    }
+  }
+
+  static String get settingsAutoFetchSharedDesc {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Langsung buka pilihan kualitas saat menerima tautan dari aplikasi lain";
+      case SupportedLanguage.english:
+        return "Open quality picker right away when a link is shared from another app";
+    }
+  }
+
+  static String get settingsSectionNotifications {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Notifikasi & Izin";
+      case SupportedLanguage.english:
+        return "Notifications & Permissions";
+    }
+  }
+
+  static String get settingsDownloadNotifTitle {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Notifikasi Unduhan & Update";
+      case SupportedLanguage.english:
+        return "Download & Update Alerts";
+    }
+  }
+
+  static String get settingsDownloadNotifDesc {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Tampilkan progres unduhan, hasil selesai, dan info pembaruan";
+      case SupportedLanguage.english:
+        return "Show download progress, completion status, and app updates";
+    }
+  }
+
+  static String get settingsPermissionMedia {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Akses Media & Penyimpanan";
+      case SupportedLanguage.english:
+        return "Media & Storage Access";
+    }
+  }
+
+  static String get settingsPermissionNotifications {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Izin Notifikasi Sistem";
+      case SupportedLanguage.english:
+        return "System Notification Permission";
+    }
+  }
+
+  static String get settingsPermissionInstall {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Pasang Pembaruan (APK)";
+      case SupportedLanguage.english:
+        return "Install Updates (APK)";
+    }
+  }
+
+  static String get settingsPermissionGranted {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Aktif";
+      case SupportedLanguage.english:
+        return "Granted";
+    }
+  }
+
+  static String get settingsPermissionDenied {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Belum aktif";
+      case SupportedLanguage.english:
+        return "Not granted";
+    }
+  }
+
+  static String get settingsPermissionChecking {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Memeriksa...";
+      case SupportedLanguage.english:
+        return "Checking...";
+    }
+  }
+
+  static String get settingsSectionEngineStorage {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Penyimpanan & Mesin";
+      case SupportedLanguage.english:
+        return "Storage & Engine";
+    }
+  }
+
+  static String get settingsDirectYoutubeTitle {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Ekstraksi YouTube di Perangkat";
+      case SupportedLanguage.english:
+        return "On-Device YouTube Extraction";
+    }
+  }
+
+  static String get settingsDirectYoutubeDesc {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Coba ekstraksi langsung di perangkat sebelum fallback ke server";
+      case SupportedLanguage.english:
+        return "Try local on-device extraction first before falling back to server";
+    }
+  }
+
+  static String get settingsServerStatusTitle {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Status Server Unduhan";
+      case SupportedLanguage.english:
+        return "Download Server Status";
+    }
+  }
+
+  static String get settingsServerChecking {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Memeriksa koneksi...";
+      case SupportedLanguage.english:
+        return "Checking connection...";
+    }
+  }
+
+  static String settingsServerOnlineMs(int ms) {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Terhubung · $ms ms";
+      case SupportedLanguage.english:
+        return "Connected · $ms ms";
+    }
+  }
+
+  static String get settingsServerOffline {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Tidak terjangkau";
+      case SupportedLanguage.english:
+        return "Unreachable";
+    }
+  }
+
+  static String get settingsServerRecheck {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Cek Ulang";
+      case SupportedLanguage.english:
+        return "Recheck";
+    }
+  }
+
+  static String get settingsStorageDownloadsTitle {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "File Unduhan Lokal";
+      case SupportedLanguage.english:
+        return "Local Downloads";
+    }
+  }
+
+  static String settingsDownloadsCount(int count) {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "$count file";
+      case SupportedLanguage.english:
+        return "$count file${count == 1 ? '' : 's'}";
+    }
+  }
+
+  static String get settingsStorageCacheTitle {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Cache & Thumbnail";
+      case SupportedLanguage.english:
+        return "Cache & Thumbnails";
+    }
+  }
+
+  static String get settingsStorageScanning {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Menghitung penyimpanan...";
+      case SupportedLanguage.english:
+        return "Calculating storage...";
+    }
+  }
+
+  static String get settingsClearCacheTitle {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Bersihkan Cache";
+      case SupportedLanguage.english:
+        return "Clear Cache";
+    }
+  }
+
+  static String get settingsClearCacheDesc {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Hapus file sementara dan pratinjau thumbnail";
+      case SupportedLanguage.english:
+        return "Remove temporary files and cached thumbnails";
+    }
+  }
+
+  static String settingsClearCacheDone(String freedSize) {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Cache dibersihkan ($freedSize dibebaskan)";
+      case SupportedLanguage.english:
+        return "Cache cleared ($freedSize freed)";
+    }
+  }
+
+  static String get settingsClearHistoryTitle {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Hapus Riwayat Unduhan";
+      case SupportedLanguage.english:
+        return "Clear Download History";
+    }
+  }
+
+  static String get settingsClearHistoryDesc {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Kosongkan daftar riwayat di tab Unduhan";
+      case SupportedLanguage.english:
+        return "Clear the history list in the Downloads tab";
+    }
+  }
+
+  static String get settingsClearHistoryConfirmTitle {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Hapus Riwayat Unduhan?";
+      case SupportedLanguage.english:
+        return "Clear Download History?";
+    }
+  }
+
+  static String get settingsClearHistoryConfirmBody {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Daftar riwayat unduhan akan dihapus dari aplikasi.";
+      case SupportedLanguage.english:
+        return "The download history list will be cleared from the app.";
+    }
+  }
+
+  static String get settingsClearHistoryDeleteFiles {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Hapus juga file hasil unduhan di perangkat";
+      case SupportedLanguage.english:
+        return "Also delete downloaded files from this device";
+    }
+  }
+
+  static String get settingsClearHistoryDone {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Riwayat unduhan dibersihkan";
+      case SupportedLanguage.english:
+        return "Download history cleared";
+    }
+  }
+
+  static String get settingsResetTitle {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Reset Pengaturan ke Default";
+      case SupportedLanguage.english:
+        return "Reset Settings to Default";
+    }
+  }
+
+  static String get settingsResetDesc {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Kembalikan tema, kualitas, dan opsi unduhan ke awal";
+      case SupportedLanguage.english:
+        return "Restore theme, quality, and download options to defaults";
+    }
+  }
+
+  static String get settingsResetConfirmBody {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Semua preferensi tampilan, kualitas default, dan notifikasi akan dikembalikan ke setelan awal. File unduhan tidak dihapus.";
+      case SupportedLanguage.english:
+        return "All display, default quality, and notification preferences will return to their defaults. Downloaded files are kept.";
+    }
+  }
+
+  static String get settingsResetDone {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Pengaturan dikembalikan ke default";
+      case SupportedLanguage.english:
+        return "Settings reset to defaults";
+    }
+  }
+
+  static String get settingsSectionAbout {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Tentang & Legal";
+      case SupportedLanguage.english:
+        return "About & Legal";
+    }
+  }
+
+  static String get settingsShareApp {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Bagikan Aplikasi";
+      case SupportedLanguage.english:
+        return "Share App";
+    }
+  }
+
+  static String get settingsShareAppDesc {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Kirim file installer EL-Saver ke perangkat lain";
+      case SupportedLanguage.english:
+        return "Send the EL-Saver installer to another device";
+    }
+  }
+
+  static String get settingsCheckingUpdate {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Memeriksa pembaruan...";
+      case SupportedLanguage.english:
+        return "Checking for updates...";
+    }
+  }
+
+  static String get settingsCancel {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Batal";
+      case SupportedLanguage.english:
+        return "Cancel";
+    }
+  }
+
+  static String get settingsConfirm {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Lanjutkan";
+      case SupportedLanguage.english:
+        return "Confirm";
+    }
+  }
+
+  static String get settingsOk {
+    switch (_currentLanguage) {
+      case SupportedLanguage.indonesian:
+        return "Mengerti";
+      case SupportedLanguage.english:
+        return "Got it";
     }
   }
 }

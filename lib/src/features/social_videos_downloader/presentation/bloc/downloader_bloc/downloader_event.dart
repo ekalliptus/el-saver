@@ -79,3 +79,12 @@ class DownloaderRetryDownload extends DownloaderEvent {
   @override
   List<Object?> get props => [path];
 }
+
+class DownloaderClearHistory extends DownloaderEvent {
+  final bool deleteFiles;
+
+  const DownloaderClearHistory({this.deleteFiles = false});
+
+  @override
+  List<Object?> get props => [deleteFiles];
+}

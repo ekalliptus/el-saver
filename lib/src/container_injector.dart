@@ -6,7 +6,6 @@ import 'core/helpers/dio_helper.dart';
 import 'core/services/premium_service.dart';
 import 'core/services/update_service.dart';
 import 'core/services/permission_service.dart';
-import 'features/cookie_auth/cookie_auth_injector.dart';
 import 'features/social_videos_downloader/downloader_injector.dart';
 
 final sl = GetIt.instance;
@@ -61,7 +60,4 @@ void initApp() {
 
   // Init downloader Bloc
   initDownloader();
-
-  // Init cookie auth
-  initCookieAuth();
 }

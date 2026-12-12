@@ -7,12 +7,12 @@ import '../../../../../core/utils/app_colors.dart';
 import 'animated_toggle_button.dart';
 
 class DownloaderBottomAppBar extends StatelessWidget {
-  final VoidCallback? onAccountsPressed;
+  final VoidCallback? onSettingsPressed;
   final VoidCallback? onStatusPressed;
 
   const DownloaderBottomAppBar({
     super.key,
-    this.onAccountsPressed,
+    this.onSettingsPressed,
     this.onStatusPressed,
   });
 
@@ -80,10 +80,10 @@ class DownloaderBottomAppBar extends StatelessWidget {
                 ),
               ),
               _BuildActionButton(
-                icon: Icons.person_rounded,
-                onPressed: onAccountsPressed ?? () {},
+                icon: Icons.settings_rounded,
+                onPressed: onSettingsPressed ?? () {},
                 isDark: isDark,
-                tooltip: 'Accounts',
+                tooltip: 'Settings',
                 isSecondary: true,
               ),
             ],
