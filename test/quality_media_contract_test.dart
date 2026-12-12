@@ -1,8 +1,11 @@
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:el_saver/src/core/utils/app_constants.dart';
 import 'package:el_saver/src/features/social_videos_downloader/data/models/video_model.dart';
 import 'package:el_saver/src/features/social_videos_downloader/domain/entities/download_item.dart';
+import 'package:el_saver/src/features/social_videos_downloader/domain/entities/video.dart';
 import 'package:el_saver/src/features/social_videos_downloader/domain/entities/video_link.dart';
+import 'package:el_saver/src/features/social_videos_downloader/presentation/widgets/downloader_Screen/bottom_sheet/count_view.dart';
 
 void main() {
   test('yt-dlp info preserves all quality options as deferred video links', () {
@@ -111,5 +114,84 @@ void main() {
         SocialPlatform.bilibili);
     expect(DownloadItem.platformNameOf(SocialPlatform.bilibili),
         'Bilibili Global / Bstation');
+  });
+
+  testWidgets(
+      'BottomSheetCountItems defaults to audio for YouTube Music and video for YouTube',
+      (tester) async {
+    const links = [
+      VideoLink(
+        id: 'yt-direct-1080p',
+        quality: '📺 1080p',
+        link: '',
+        height: 1080,
+        mediaKind: MediaKind.video,
+        mode: 'video',
+        extension: '.mp4',
+        isDeferred: true,
+      ),
+      VideoLink(
+        id: 'yt-direct-audio',
+        quality: '🎵 Audio Only',
+        link: '',
+        mediaKind: MediaKind.audio,
+        mode: 'audio',
+        extension: '.m4a',
+        isDeferred: true,
+      ),
+    ];
+
+    VideoLink? selectedMusic;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: BottomSheetCountItems(
+            key: const ValueKey('ytm'),
+            videoData: const Video(
+              success: true,
+              message: 'Success',
+              srcUrl: 'https://music.youtube.com/watch?v=fHI8X4OXluQ',
+              ogUrl: '',
+              title: 'Blinding Lights',
+              picture: '',
+              images: [],
+              timeTaken: '',
+              rId: 'ytm-1',
+              videoLinks: links,
+            ),
+            onChanged: (link) => selectedMusic = link,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(selectedMusic?.mediaKind, MediaKind.audio);
+
+    VideoLink? selectedVideo;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: BottomSheetCountItems(
+            key: const ValueKey('yt'),
+            videoData: const Video(
+              success: true,
+              message: 'Success',
+              srcUrl: 'https://youtu.be/k7d0FANlZwQ',
+              ogUrl: '',
+              title: 'Kelakuan Tetangga',
+              picture: '',
+              images: [],
+              timeTaken: '',
+              rId: 'yt-1',
+              videoLinks: links,
+            ),
+            onChanged: (link) => selectedVideo = link,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(selectedVideo?.height, 1080);
+    expect(selectedVideo?.mediaKind, MediaKind.video);
   });
 }

@@ -27,6 +27,7 @@ class MainActivity: FlutterActivity() {
     private val DEVICE_ID_CHANNEL = "device_id"
     private val SHARE_INTENT_CHANNEL = "share_intent"
     private val DOWNLOAD_FG_CHANNEL = "download_foreground"
+    private val MEDIA_MUXER_CHANNEL = "media_muxer"
     private var methodChannel: MethodChannel? = null
     private var shareChannel: MethodChannel? = null
     private var pendingSharedText: String? = null
@@ -208,6 +209,32 @@ class MainActivity: FlutterActivity() {
                 }
                 else -> result.notImplemented()
             }
+        }
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            MEDIA_MUXER_CHANNEL
+        ).setMethodCallHandler { call, result ->
+            if (call.method != "mux") {
+                result.notImplemented()
+                return@setMethodCallHandler
+            }
+
+            val videoPath = call.argument<String>("videoPath")?.trim()
+            val audioPath = call.argument<String>("audioPath")?.trim()
+            val outputPath = call.argument<String>("outputPath")?.trim()
+            if (videoPath.isNullOrEmpty() || audioPath.isNullOrEmpty() || outputPath.isNullOrEmpty()) {
+                result.error("INVALID_ARGS", "videoPath, audioPath, and outputPath are required.", null)
+                return@setMethodCallHandler
+            }
+
+            MediaMuxerHelper.muxAsync(
+                videoPath = videoPath,
+                audioPath = audioPath,
+                outputPath = outputPath,
+                onSuccess = { path -> result.success(path) },
+                onError = { code, message -> result.error(code, message, null) },
+            )
         }
     }
 

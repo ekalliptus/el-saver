@@ -105,7 +105,9 @@ class VideoModel extends Video {
       final url = json["url"] as String? ?? "";
       final filename = json["filename"] as String? ?? "Video";
       final extension = _extensionFromFilename(filename);
-      final kind = extension == '.mp3' ? MediaKind.audio : MediaKind.video;
+      final kind = (extension == '.mp3' || extension == '.m4a')
+          ? MediaKind.audio
+          : MediaKind.video;
       videoLinks.add(VideoLinkModel(
         id: 'cobalt-0',
         quality: _fmt(kind == MediaKind.audio ? "Audio (MP3)" : "Best Quality"),

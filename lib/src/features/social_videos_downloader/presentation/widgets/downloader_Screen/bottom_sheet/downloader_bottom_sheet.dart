@@ -1,7 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:el_saver/src/features/social_videos_downloader/domain/entities/download_item.dart';
 import 'package:el_saver/src/features/social_videos_downloader/domain/entities/video.dart';
 import 'package:el_saver/src/features/social_videos_downloader/domain/entities/video_link.dart';
+
+import '../../../../../../core/utils/app_constants.dart';
 
 import '../../../../../../core/common_widgets/custom_elevated_button.dart';
 import '../../../../../../core/common_widgets/skeleton_loader.dart';
@@ -81,10 +84,16 @@ class _QualityPicker extends StatefulWidget {
 }
 
 class _QualityPickerState extends State<_QualityPicker> {
-  late VideoLink _selected = widget.video.videoLinks.firstWhere(
-    (link) => !link.isAudio,
-    orElse: () => widget.video.videoLinks.first,
-  );
+  late VideoLink _selected = () {
+    final links = widget.video.videoLinks;
+    final preferAudio =
+        DownloadItem.detectPlatform(widget.video.srcUrl) ==
+            SocialPlatform.youtubeMusic;
+    return links.firstWhere(
+      (link) => preferAudio ? link.isAudio : !link.isAudio,
+      orElse: () => links.first,
+    );
+  }();
 
   @override
   Widget build(BuildContext context) {

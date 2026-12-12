@@ -19,6 +19,7 @@ import '../../../../../core/utils/app_enums.dart';
 import '../../../../../core/utils/app_constants.dart';
 import '../../../../../core/utils/app_strings.dart';
 import '../../../domain/entities/download_item.dart';
+import '../../../domain/entities/resolved_media.dart';
 import '../../../domain/entities/video_item.dart';
 import '../../../domain/entities/video_link.dart';
 import '../../../domain/usecase/get_video_usecase.dart';
@@ -170,7 +171,7 @@ class DownloaderBloc extends Bloc<DownloaderEvent, DownloaderState> {
       }
 
       String? resolutionError;
-      dynamic resolved;
+      ResolvedMedia? resolved;
       resolution.fold(
         (failure) => resolutionError = failure.message,
         (media) => resolved = media,
@@ -192,12 +193,13 @@ class DownloaderBloc extends Bloc<DownloaderEvent, DownloaderState> {
         return;
       }
 
-      final selectedLink = resolved.url as String;
+      final resolvedMedia = resolved!;
+      final selectedLink = resolvedMedia.url;
       final path = await _getPathById(
         event.video.rId,
         optionId: selectedVideoLink.id,
         quality: selectedVideoLink.quality,
-        extension: resolved.extension as String,
+        extension: resolvedMedia.extension,
       );
 
       if (path != initialPath && _cancelTokens.containsKey(path)) {
@@ -276,6 +278,7 @@ class DownloaderBloc extends Bloc<DownloaderEvent, DownloaderState> {
       SaveVideoParams params = SaveVideoParams(
         savePath: path,
         videoLink: selectedLink,
+        media: resolvedMedia,
         cancelToken: cancelToken,
         onReceiveProgress: onProgressUpdate,
       );

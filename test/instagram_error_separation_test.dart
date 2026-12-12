@@ -93,6 +93,7 @@ class _SaveErrorDataSource implements VideoBaseRemoteDataSource {
   Future<String> saveVideo({
     required String videoLink,
     required String savePath,
+    ResolvedMedia? media,
     CancelToken? cancelToken,
     Function(int received, int total)? onReceiveProgress,
   }) async {

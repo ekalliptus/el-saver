@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:el_saver/src/features/social_videos_downloader/domain/entities/download_item.dart';
 import 'package:el_saver/src/features/social_videos_downloader/domain/entities/video.dart';
 import 'package:el_saver/src/features/social_videos_downloader/domain/entities/video_link.dart';
 import 'package:intl/intl.dart';
 
 import '../../../../../../core/utils/app_colors.dart';
+import '../../../../../../core/utils/app_constants.dart';
 import '../../../../../../core/utils/app_strings.dart';
 
 class CountView extends StatelessWidget {
@@ -57,9 +59,13 @@ class BottomSheetCountItemsState extends State<BottomSheetCountItems> {
     super.initState();
     _generateUniqueQualityNames();
     if (uniqueQualityNames.isNotEmpty) {
-      // Default to the first non-audio quality and mirror it in the dropdown.
       final links = widget.videoData.videoLinks;
-      var defaultIndex = links.indexWhere((l) => !l.isAudio);
+      final preferAudio =
+          DownloadItem.detectPlatform(widget.videoData.srcUrl) ==
+              SocialPlatform.youtubeMusic;
+      var defaultIndex = links.indexWhere(
+        (l) => preferAudio ? l.isAudio : !l.isAudio,
+      );
       if (defaultIndex < 0) defaultIndex = 0;
       selectedQuality = uniqueQualityNames[defaultIndex];
       // Push the default to the parent so Download works without opening the

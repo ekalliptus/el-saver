@@ -95,6 +95,7 @@ class VideoRepo implements VideoBaseRepo {
   Future<Either<Failure, String>> saveVideo({
     required String videoLink,
     required String savePath,
+    ResolvedMedia? media,
     CancelToken? cancelToken,
     Function(int received, int total)? onReceiveProgress,
   }) async {
@@ -102,6 +103,7 @@ class VideoRepo implements VideoBaseRepo {
       final String message = await remoteDataSource.saveVideo(
         savePath: savePath,
         videoLink: videoLink,
+        media: media,
         cancelToken: cancelToken,
         onReceiveProgress: onReceiveProgress,
       );

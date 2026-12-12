@@ -19,6 +19,7 @@ abstract class VideoBaseRepo {
   Future<Either<Failure, String>> saveVideo({
     required String videoLink,
     required String savePath,
+    ResolvedMedia? media,
     CancelToken? cancelToken,
     Function(int received, int total)? onReceiveProgress,
   });

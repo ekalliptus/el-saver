@@ -14,6 +14,7 @@ import '../../../../core/utils/api_config.dart';
 import '../../domain/entities/resolved_media.dart';
 import '../../domain/entities/video_link.dart';
 import 'download_error_classifier.dart';
+import 'youtube_direct_extractor.dart';
 
 abstract class VideoBaseRemoteDataSource {
   Future<VideoModel> getVideo(String videoLink);
@@ -27,6 +28,7 @@ abstract class VideoBaseRemoteDataSource {
   Future<String> saveVideo({
     required String videoLink,
     required String savePath,
+    ResolvedMedia? media,
     CancelToken? cancelToken,
     Function(int received, int total)? onReceiveProgress,
   });
@@ -42,6 +44,7 @@ class _BotChallengeException implements Exception {
 
 class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
   final DioHelper dioHelper;
+  final YoutubeDirectExtractor? youtubeDirectExtractor;
   final Duration pollInterval;
   late final Dio _tunnelCheckDio = Dio(BaseOptions(
     connectTimeout: const Duration(seconds: 3),
@@ -50,6 +53,7 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
 
   TiktokVideoRemoteDataSource({
     required this.dioHelper,
+    this.youtubeDirectExtractor,
     this.pollInterval = const Duration(seconds: 2),
   });
 
@@ -231,6 +235,13 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
       return [tikwm, ...cobalt, ytSequential];
     }
     if (_isYoutubeUrl(url)) {
+      if (youtubeDirectExtractor != null) {
+        return [
+          () => youtubeDirectExtractor!.extractVideo(url),
+          ytSequential,
+          ...cobalt,
+        ];
+      }
       // YouTube: yt-dlp /info gives real qualities; cobalt as backup.
       return [ytSequential, ...cobalt];
     }
@@ -411,9 +422,43 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
     throw Exception(AppStrings.serverCannotProcessVideo);
   }
 
-  /// Resolve an audio-only (MP3) URL via the yt-dlp async job queue.
+  /// Resolve an audio-only URL on demand (direct YouTube first, then yt-dlp).
   @override
   Future<String> getAudioUrl(String videoLink, {CancelToken? cancelToken}) async {
+    if (youtubeDirectExtractor != null && _isYoutubeUrl(videoLink)) {
+      try {
+        final resolved = await youtubeDirectExtractor!.resolveMedia(
+          videoLink,
+          const VideoLink(
+            id: 'audio-m4a',
+            quality: 'Audio',
+            link: '',
+            isAudio: true,
+            mode: 'audio',
+            extension: '.m4a',
+            isDeferred: true,
+          ),
+          cancelToken: cancelToken,
+        );
+        return resolved.url;
+      } on DioException catch (e) {
+        if (e.type == DioExceptionType.cancel ||
+            cancelToken?.isCancelled == true) {
+          rethrow;
+        }
+        developer.log(
+          'Direct YouTube audio resolution failed, falling back to server: $e',
+          name: 'VideoAPI',
+        );
+      } catch (e) {
+        if (cancelToken?.isCancelled == true) rethrow;
+        developer.log(
+          'Direct YouTube audio resolution failed, falling back to server: $e',
+          name: 'VideoAPI',
+        );
+      }
+    }
+
     final baseUrl = ApiConfig.ytdlpApiUrl;
     final data = await _downloadViaYtdlpJob(
       payload: {"url": videoLink, "mode": "audio"},
@@ -806,6 +851,32 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
         mediaKind: option.mediaKind,
       );
     }
+
+    if (youtubeDirectExtractor != null && _isYoutubeUrl(sourceUrl)) {
+      try {
+        return await youtubeDirectExtractor!.resolveMedia(
+          sourceUrl,
+          option,
+          cancelToken: cancelToken,
+        );
+      } on DioException catch (e) {
+        if (e.type == DioExceptionType.cancel ||
+            cancelToken?.isCancelled == true) {
+          rethrow;
+        }
+        developer.log(
+          'Direct YouTube resolveMedia failed, falling back to server: $e',
+          name: 'VideoAPI',
+        );
+      } catch (e) {
+        if (cancelToken?.isCancelled == true) rethrow;
+        developer.log(
+          'Direct YouTube resolveMedia failed, falling back to server: $e',
+          name: 'VideoAPI',
+        );
+      }
+    }
+
     final baseUrl = ApiConfig.ytdlpApiUrl;
     final data = await _downloadViaYtdlpJob(
       payload: {
@@ -827,7 +898,9 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
     final kindName = data["mediaKind"]?.toString();
     final kind = MediaKind.values.firstWhere(
       (value) => value.name == kindName,
-      orElse: () => extension == '.mp3' ? MediaKind.audio : option.mediaKind,
+      orElse: () => (extension == '.mp3' || extension == '.m4a')
+          ? MediaKind.audio
+          : option.mediaKind,
     );
     return ResolvedMedia(
       url: url,
@@ -881,6 +954,7 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
   Future<String> saveVideo({
     required String videoLink,
     required String savePath,
+    ResolvedMedia? media,
     CancelToken? cancelToken,
     Function(int received, int total)? onReceiveProgress,
   }) async {
@@ -896,7 +970,16 @@ class TiktokVideoRemoteDataSource implements VideoBaseRemoteDataSource {
       developer.log("Starting download: $videoLink to $savePath",
           name: "DownloadService");
 
-      if (_isImagePath(savePath)) {
+      if (media != null &&
+          media.useChunkedRange &&
+          youtubeDirectExtractor != null) {
+        await youtubeDirectExtractor!.downloadResolvedMedia(
+          media: media,
+          savePath: savePath,
+          cancelToken: cancelToken,
+          onReceiveProgress: onReceiveProgress,
+        );
+      } else if (_isImagePath(savePath)) {
         await dioHelper.downloadImage(
           savePath: savePath,
           downloadLink: videoLink,
