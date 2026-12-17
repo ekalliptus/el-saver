@@ -39,31 +39,12 @@ object RelayCore {
         return false
     }
 
-    /** Who hears about money-in: each server matches only its own waiting payments. */
-    private class Target(val name: String, val url: String, val secret: String)
-
-    private val targets = listOf(
-        Target("EL-Saver", BuildConfig.WEBHOOK_URL, BuildConfig.WEBHOOK_SECRET),
-        Target("ERP", BuildConfig.ERP_WEBHOOK_URL, BuildConfig.ERP_WEBHOOK_SECRET),
-    )
-
-    /** "EL-Saver ✓, ERP ✗": which targets were built with a secret. */
-    fun secretsSummary(): String =
-        targets.joinToString(", ") { "${it.name} ${if (it.secret.isEmpty()) "✗" else "✓"}" }
-
-    /** Reports [amount] to every target that has a secret; a target that fails does not stop the rest. */
-    fun postWebhook(context: Context, amount: Long) {
-        for (target in targets) {
-            if (target.secret.isEmpty()) {
-                log(context, "${target.name}: secret kosong, dilewati")
-                continue
-            }
-            postTo(context, target, amount)
+    fun postWebhook(context: Context, amount: Long): Pair<Int, String> {
+        val secret = BuildConfig.WEBHOOK_SECRET
+        if (secret.isEmpty()) {
+            log(context, "GAGAL: WEBHOOK_SECRET kosong")
+            return -1 to "WEBHOOK_SECRET belum diisi di build"
         }
-    }
-
-    private fun postTo(context: Context, target: Target, amount: Long) {
-        val secret = target.secret
         val ts = System.currentTimeMillis() / 1000
         val status = "settlement"
         val nonce = generateNonce()
@@ -75,7 +56,7 @@ object RelayCore {
         val body =
             """{"gross_amount":"$amount","status":"$status","timestamp":$ts,"nonce":"$nonce","signature":"$sig"}"""
         val result = try {
-            val conn = URL(target.url).openConnection() as HttpURLConnection
+            val conn = URL(BuildConfig.WEBHOOK_URL).openConnection() as HttpURLConnection
             conn.requestMethod = "POST"
             conn.connectTimeout = 10000
             conn.readTimeout = 15000
@@ -91,6 +72,7 @@ object RelayCore {
         } catch (e: Exception) {
             0 to (e.message ?: "network error")
         }
-        log(context, "${target.name} Rp$amount -> ${result.first} ${result.second}")
+        log(context, "Rp$amount -> ${result.first} ${result.second}")
+        return result
     }
 }

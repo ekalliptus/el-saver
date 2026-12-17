@@ -67,12 +67,12 @@ class MainActivity : Activity() {
 
     private fun refresh() {
         val enabled = NotificationListenerCompat.isListenerEnabled(this)
+        val secretOk = BuildConfig.WEBHOOK_SECRET.isNotEmpty()
         val log = getSharedPreferences("relay", MODE_PRIVATE).getString("log", "") ?: ""
         status.text = buildString {
             append("Akses notifikasi: ").append(if (enabled) "AKTIF ✓" else "BELUM AKTIF ✗").append('\n')
-            append("Secret: ").append(RelayCore.secretsSummary()).append('\n')
-            append("Webhook: ").append(BuildConfig.WEBHOOK_URL).append('\n')
-            append("ERP: ").append(BuildConfig.ERP_WEBHOOK_URL).append("\n\n")
+            append("Secret: ").append(if (secretOk) "terpasang ✓" else "KOSONG ✗").append('\n')
+            append("Webhook: ").append(BuildConfig.WEBHOOK_URL).append("\n\n")
             append("Log peristiwa:\n").append(if (log.isEmpty()) "(belum ada)" else log)
         }
     }
