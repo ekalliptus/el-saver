@@ -42,6 +42,7 @@ class RelayService : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val pkg = sbn?.packageName ?: return
         if (pkg !in walletPackages) return
+        if (sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
         val extras = sbn.notification.extras
         val text = listOf(
             extras.getCharSequence(Notification.EXTRA_TEXT),
@@ -57,11 +58,14 @@ class RelayService : NotificationListenerService() {
         ).any { lower.contains(it) } &&
             !lower.contains("keluar") &&
             !lower.contains("terkirim")
-        if (!incoming) return
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+        val message = if (title == text) text else "$title $text"
         val amount = extractRupiah(text) ?: return
         if (amount < 1000) return
+        val merchantCredit = Merchant.accepts(pkg, message, amount)
+        if (!merchantCredit && (!incoming || amount % 1000 == 0L)) return
         if (RelayCore.isDuplicate(this, amount)) return
-        Thread { RelayCore.postWebhook(this, amount) }.start()
+        Thread { RelayCore.postWebhook(this, amount, sbn.postTime, merchantCredit) }.start()
     }
 
     /**

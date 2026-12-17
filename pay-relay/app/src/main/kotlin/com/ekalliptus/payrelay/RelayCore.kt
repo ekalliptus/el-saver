@@ -51,21 +51,24 @@ object RelayCore {
     fun secretsSummary(): String =
         targets.joinToString(", ") { "${it.name} ${if (it.secret.isEmpty()) "✗" else "✓"}" }
 
-    /** Reports [amount] to every target that has a secret; a target that fails does not stop the rest. */
-    fun postWebhook(context: Context, amount: Long) {
-        for (target in targets) {
-            if (target.secret.isEmpty()) {
-                log(context, "${target.name}: secret kosong, dilewati")
-                continue
-            }
-            postTo(context, target, amount)
+    fun probe(context: Context) {
+        postTo(context, targets.last(), 0, System.currentTimeMillis() / 1000, "probe")
+    }
+
+    fun postWebhook(context: Context, amount: Long, postedAt: Long, merchantCredit: Boolean) {
+        // EL-Saver uses a nonzero suffix. Never send a shop payment to both services.
+        if (merchantCredit) {
+            // Signed with the notification's own time, so a replayed old notice cannot confirm a sale.
+            postTo(context, targets.last(), amount, postedAt / 1000, "settlement")
+        } else if (amount % 1000 != 0L) {
+            // EL-Saver as before: signed with the current time, so its replay after a reconnect still counts.
+            postTo(context, targets.first(), amount, System.currentTimeMillis() / 1000, "settlement")
         }
     }
 
-    private fun postTo(context: Context, target: Target, amount: Long) {
+    private fun postTo(context: Context, target: Target, amount: Long, ts: Long, status: String) {
         val secret = target.secret
-        val ts = System.currentTimeMillis() / 1000
-        val status = "settlement"
+        if (secret.isBlank()) return
         val nonce = generateNonce()
         // Server contract (v2): HMAC-SHA256 over "order_id|gross_amount|status|timestamp|nonce".
         val msg = "|$amount|$status|$ts|$nonce"
@@ -76,6 +79,7 @@ object RelayCore {
             """{"gross_amount":"$amount","status":"$status","timestamp":$ts,"nonce":"$nonce","signature":"$sig"}"""
         val result = try {
             val conn = URL(target.url).openConnection() as HttpURLConnection
+            conn.instanceFollowRedirects = false
             conn.requestMethod = "POST"
             conn.connectTimeout = 10000
             conn.readTimeout = 15000
@@ -87,6 +91,7 @@ object RelayCore {
             val code = conn.responseCode
             val resp = (if (code in 200..299) conn.inputStream else conn.errorStream)
                 ?.bufferedReader()?.use { it.readText() } ?: ""
+            conn.disconnect()
             code to resp.take(200)
         } catch (e: Exception) {
             0 to (e.message ?: "network error")

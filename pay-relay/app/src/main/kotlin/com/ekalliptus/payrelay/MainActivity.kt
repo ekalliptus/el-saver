@@ -29,10 +29,10 @@ class MainActivity : Activity() {
             }
         })
         root.addView(Button(this).apply {
-            text = "2. Kirim Webhook Tes"
+            text = "2. Tes koneksi ERP (tanpa pembayaran)"
             setOnClickListener {
                 Thread {
-                    RelayCore.postWebhook(this@MainActivity, 12345)
+                    RelayCore.probe(this@MainActivity)
                     runOnUiThread { refresh() }
                 }.start()
             }
