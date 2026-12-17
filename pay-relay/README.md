@@ -16,9 +16,16 @@ DANA app notification ("Dana masuk Rp15.027")
   → server matches a fresh (<48h) pending order by amount → license activated
 ```
 
-Signature: HMAC-SHA256 over `"|<amount>|<unix-seconds>"` with the same
-`WEBHOOK_SECRET` as the server (`/opt/anrsaver/.env` on the VPS).
+Signature: HMAC-SHA256 over `"|<amount>|settlement|<unix-seconds>|<nonce>"` with the
+same `WEBHOOK_SECRET` as the server (`/opt/anrsaver/.env` on the VPS).
 Duplicate notifications of the same amount within 10 minutes are skipped.
+
+Since 2.2 the same notification also goes to the ERP cashier (MyEkalliptus):
+`https://erp-api.ekalliptus.com/api/public/qris/webhook`, signed the same way
+with its own secret, `QRIS_WEBHOOK_SECRET` in `/opt/erp-ekalliptus/.env`. Each
+server matches only its own waiting payments and answers 404 for the others'
+amounts, so a 404 from one of them in the log is normal. A target built
+without a secret is skipped.
 
 ## Setup (once, on the merchant phone)
 
@@ -34,7 +41,7 @@ Duplicate notifications of the same amount within 10 minutes are skipped.
 
 ```
 cd pay-relay
-../android/gradlew.bat assembleRelease -PwebhookSecret=<value from /opt/anrsaver/.env>
+../android/gradlew.bat assembleRelease -PwebhookSecret=<value from /opt/anrsaver/.env> -PerpWebhookSecret=<QRIS_WEBHOOK_SECRET from /opt/erp-ekalliptus/.env>
 ```
 
 Output: `app/build/outputs/apk/release/app-release.apk`.

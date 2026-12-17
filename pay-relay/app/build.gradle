@@ -11,13 +11,18 @@ android {
         applicationId "com.ekalliptus.payrelay"
         minSdk 23
         targetSdk 36
-        versionCode 3
-        versionName "2.1"
-        // Passed at build time: gradlew assembleRelease -PwebhookSecret=...
+        versionCode 4
+        versionName "2.2"
+        // Passed at build time: gradlew assembleRelease -PwebhookSecret=... -PerpWebhookSecret=...
         buildConfigField "String", "WEBHOOK_URL",
                 "\"https://api.ekalliptus.com/cookie-sync/premium/webhook\""
         buildConfigField "String", "WEBHOOK_SECRET",
                 "\"${project.findProperty('webhookSecret') ?: ''}\""
+        // The ERP cashier's QRIS payments (MyEkalliptus), with a secret of their own.
+        buildConfigField "String", "ERP_WEBHOOK_URL",
+                "\"https://erp-api.ekalliptus.com/api/public/qris/webhook\""
+        buildConfigField "String", "ERP_WEBHOOK_SECRET",
+                "\"${project.findProperty('erpWebhookSecret') ?: ''}\""
     }
 
     signingConfigs {
