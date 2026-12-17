@@ -20,31 +20,21 @@ Signature: HMAC-SHA256 over `"|<amount>|settlement|<unix-seconds>|<nonce>"` with
 same `WEBHOOK_SECRET` as the server (`/opt/anrsaver/.env` on the VPS).
 Duplicate notifications of the same amount within 10 minutes are skipped.
 
-Since 2.3 one notification goes to at most one server, because both use the
-same DANA merchant account:
-
-- A money-in from DANA that names QRIS and a single round amount in thousands
-  (Rp 50.000, Rp 199.000) is a shop payment. It goes only to the ERP cashier
-  (`https://erp-api.ekalliptus.com/api/public/qris/webhook`, signed with its own
-  secret, `QRIS_WEBHOOK_SECRET` in `/opt/erp-ekalliptus/.env`), signed with the
-  notification's own time so a replayed old notice cannot confirm a sale.
-- Any other money-in with an amount that is not a round thousand is an
-  EL-Saver order (price plus its suffix). It goes to EL-Saver as before.
-- Anything else (other wallets, promo, balance, top-ups) is dropped.
-
-The format of DANA's notification text was written from examples, not from a
-captured merchant notice: if a shop payment does not confirm by itself, open
-the app and read its log, then adjust `Merchant.accepts`.
+Since 2.2 the same notification also goes to the ERP cashier (MyEkalliptus):
+`https://erp-api.ekalliptus.com/api/public/qris/webhook`, signed the same way
+with its own secret, `QRIS_WEBHOOK_SECRET` in `/opt/erp-ekalliptus/.env`. Each
+server matches only its own waiting payments and answers 404 for the others'
+amounts, so a 404 from one of them in the log is normal. A target built
+without a secret is skipped.
 
 ## Setup (once, on the merchant phone)
 
 1. Install the APK (built release, debug-signed).
 2. Open "EL-Saver Pay Relay" → tap **1. Izinkan Akses Notifikasi** →
    enable it for this app.
-3. Tap **2. Tes koneksi ERP (tanpa pembayaran)**: the log should show
-   `ERP Rp0 -> 200 {"status":"ok","probe":true}`. It sends no amount, so
-   nothing can be confirmed by it. The line above shows which secrets were
-   built in: both must be ✓.
+3. Tap **2. Kirim Webhook Tes** — the log should show
+   `404 {"detail":"Order tidak ditemukan"}` (that is SUCCESS: the
+   signature was accepted, no order matches the test amount).
 4. Keep the phone charged & connected; DANA notifications must be ON.
 
 ## Build (secret is NOT committed)
@@ -62,13 +52,3 @@ Output: `app/build/outputs/apk/release/app-release.apk`.
   replay-protected timestamps); see `server/cookie_sync.py premium_webhook`.
 - If amounts stop matching: webhook amount must equal a pending order's
   unique gross (whole rupiah, <48h old).
-
-## Check the notification rule
-
-```
-cd pay-relay
-javac -d build/check app/src/main/java/com/ekalliptus/payrelay/Merchant.java CheckMerchant.java && java -ea -cp build/check CheckMerchant
-```
-
-No output means every case passed. Add the real wording of a DANA merchant
-notification there before loosening `Merchant.accepts`.
